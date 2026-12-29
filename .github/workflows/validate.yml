@@ -16,12 +16,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Check Python syntax across all modules
-        run: python3 -m py_compile market_briefing_tool.py generate_briefing.py publish_webhook.py validate_briefing.py telegram_delivery.py
+        run: python3 -m py_compile market_briefing_tool.py generate_briefing.py publish_webhook.py validate_briefing.py telegram_delivery.py .githooks/secret_guard.py && python3 .githooks/secret_guard.py --self-test
 
       - name: Generate dry-run briefing & run full validation + loopback webhook test
         run: |

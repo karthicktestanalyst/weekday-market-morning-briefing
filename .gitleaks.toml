@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "telegram-bot-token"
+description = "Telegram Bot API token"
+regex = '''\b[0-9]{7,12}:[A-Za-z0-9_-]{30,50}\b'''
+tags = ["key", "telegram"]
+
+[[rules]]
+id = "telegram-supergroup-chat-id"
+description = "Telegram supergroup numeric chat ID"
+regex = '''-100[0-9]{9,14}'''
+tags = ["secret", "telegram"]

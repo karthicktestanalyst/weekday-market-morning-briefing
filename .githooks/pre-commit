@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+exec python "$ROOT/.githooks/secret_guard.py" pre-commit
