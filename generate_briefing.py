@@ -223,14 +223,35 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
         ])
 
     # Section 1: Expected Open
+    gift = data["gift_nifty"]
+    open_est = data.get("opening_estimates") or {}
+    part_oi = data.get("participant_oi") or {}
+    headlines = data.get("headlines") or []
+
     lines.append("### 1. Expected Open & Prior Session Close")
     if gift.get("available"):
         n_close = float(indices["NIFTY"]["close"])
-        implied_gap = round(float(gift["last"]) - n_close, 2)
-        tone = "positive gap-up" if implied_gap > 25 else ("negative gap-down" if implied_gap < -25 else "flat to muted")
-        lines.append(
-            f"- **GIFT Nifty Cue:** {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}% vs GIFT prior close {fmt_num(gift['prev_close'])}; updated {gift['timestamp_ist']} IST) — implies a **{tone}** start ({fmt_signed(implied_gap)} pts vs Nifty 50 prior spot close {fmt_num(n_close)})."
-        )
+        if gift.get("is_pre_market"):
+            ref_val = float(gift["last"])
+            implied_gap = round(ref_val - n_close, 2)
+            tone = "positive gap-up" if implied_gap > 25 else ("negative gap-down" if implied_gap < -25 else "flat to mildly positive/muted")
+            lines.append(
+                f"- **GIFT Nifty Pre-Market Cue ({gift['source']}):** {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}% vs GIFT prior close {fmt_num(gift['prev_close'])}; updated {gift['timestamp_ist']} IST) — implies a **{tone}** start ({fmt_signed(implied_gap)} pts vs Nifty 50 prior spot close {fmt_num(n_close)})."
+            )
+        else:
+            o_val = gift.get("open")
+            o_txt = f"Open {fmt_num(o_val)} / High {fmt_num(gift.get('high'))} / Low {fmt_num(gift.get('low'))} | " if o_val else ""
+            lines.append(
+                f"- **GIFT Nifty Cue ({gift['source']}, post-open/intraday timestamp {gift['timestamp_ist']} IST):** {o_txt}Latest {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}%). *(Note: live afternoon ticks reflect intraday action; morning runs before 09:15 IST capture the pre-market opening cue.)*"
+            )
+        if open_est:
+            est_bits = []
+            for sym, lbl in (("NIFTY", "Nifty 50"), ("BANKNIFTY", "Bank Nifty"), ("SENSEX", "BSE Sensex")):
+                e = open_est.get(sym)
+                if e:
+                    est_bits.append(f"**{lbl}:** ~{fmt_num(e['estimated_open_low'], 0)} – {fmt_num(e['estimated_open_high'], 0)} ({fmt_signed(e['implied_gap_pts'], 0)} pts / {fmt_signed(e['implied_gap_pct'])}%)")
+            if est_bits:
+                lines.append("- **Estimated Opening Bands (GIFT-scaled):** " + " | ".join(est_bits) + ".")
     else:
         lines.append("- **GIFT Nifty Cue:** Live GIFT Nifty feed unavailable at generation time; track NSE pre-open equilibrium at 9:07 AM IST and near-month futures basis below.")
 
@@ -375,6 +396,22 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
     else:
         lines.append("- **FII / DII Cash Flows:** Provisional exchange FII/DII feed unavailable at generation time.")
 
+    if part_oi.get("available") and part_oi.get("participants", {}).get("FII"):
+        pts = part_oi["participants"]
+        f_net = pts["FII"]["fut_idx_net"]
+        d_net = pts.get("DII", {}).get("fut_idx_net", 0)
+        c_net = pts.get("Client", {}).get("fut_idx_net", 0)
+        p_net = pts.get("Pro", {}).get("fut_idx_net", 0)
+        f_tone = "net short (cautious/hedged)" if f_net < 0 else "net long (bullish)"
+        lines.append(
+            f"- **FII Index Futures Positioning ({part_oi['date']} EOD):** FII **{fmt_oi_en(f_net)} contracts** ({f_tone}) | DII {fmt_oi_en(d_net)} | Pro {fmt_oi_en(p_net)} | Retail Clients {fmt_oi_en(c_net)}."
+        )
+
+    if headlines:
+        lines.append("- **Top Global & Market Headlines:**")
+        for h in headlines:
+            lines.append(f"  - [{h['source']}] {h['title']}")
+
     if ms["is_market_holiday"]:
         lines.append(f"- **Next-Session Outlook ({ms['next_trading_day']}):** Watch global cues and prior Pivot levels (Nifty PP {fmt_num(pivots['NIFTY']['PP'])}, Bank Nifty PP {fmt_num(pivots['BANKNIFTY']['PP'])}, Sensex PP {fmt_num(pivots['SENSEX']['PP'])}) at next market open.")
 
@@ -421,15 +458,54 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
             "",
         ])
 
+    open_est = data.get("opening_estimates") or {}
+    part_oi = data.get("participant_oi") or {}
+    headlines = data.get("headlines") or []
+
+    # Beginner-friendly overview box (NOT a literal translation of English)
+    nifty_pcr = zones["NIFTY"].get("pcr") if zones["NIFTY"].get("available") else None
+    nifty_mp = zones["NIFTY"].get("max_pain") if zones["NIFTY"].get("available") else None
+    fii_fut_txt = ""
+    if part_oi.get("available") and part_oi.get("participants", {}).get("FII"):
+        fn = part_oi["participants"]["FII"]["fut_idx_net"]
+        fii_fut_txt = (
+            f"வெளிநாட்டு முதலீட்டாளர்கள் (FII) ஃபியூச்சர்ஸ் சந்தையில் **{fmt_oi_ta(fn)} ஒப்பந்தங்கள்** நிகர விற்பனை (short) நிலையில் இருப்பதால், மேல்நோக்கிய ஏற்றத்தில் அவசரப்படாமல் கவனமாக இருப்பது நல்லது."
+            if fn < 0
+            else f"வெளிநாட்டு முதலீட்டாளர்கள் (FII) ஃபியூச்சர்ஸ் சந்தையில் **{fmt_oi_ta(fn)} ஒப்பந்தங்கள்** நிகர வாங்குதல் (long) நிலையில் இருப்பது சந்தைக்கு நம்பிக்கை தருகிறது."
+        )
+    lines.extend([
+        "",
+        "> **புதியவர்களுக்கான சுருக்கக் குறிப்பு (எளிமையான விளக்கம்):**",
+        f"> • **சந்தை மூட்:** {('ஆப்ஷன் தரவின்படி (PCR ' + f'{nifty_pcr:.2f}' + ', மேக்ஸ் பெயின் ' + f'{nifty_mp:,}' + ') இன்று சந்தை பெரும்பாலும் ஒரு குறுகிய வரம்புக்குள் (range-bound) இருக்க வாய்ப்புள்ளது.') if nifty_pcr is not None else 'முந்தைய பிவட் நிலைகளை வைத்து சந்தையின் திசையைப் பார்க்கலாம்.'}",
+        f"> • **பெரிய முதலீட்டாளர்கள் சிக்னல்:** {fii_fut_txt if fii_fut_txt else 'பணச் சந்தை (Cash) மற்றும் ஃபியூச்சர்ஸ் வரவுகளை ஒன்றாகப் பார்ப்பது முக்கியம்.'}",
+        f"> • **எப்படிப் படிப்பது?** **ஆதரவு (S1/S2/S3)** என்றால் விலை குறையும்போது வாங்குபவர்கள் வரும் இடம்; **எதிர்ப்பு (R1/R2/R3)** என்றால் விலை உயரும்போது லாபம் எடுத்து விற்பவர்கள் வரும் இடம்.",
+        "",
+    ])
+
     # Section 1
     lines.append("### 1. எதிர்பார்க்கப்படும் தொடக்கம் மற்றும் முந்தைய நாள் முடிவு")
     if gift.get("available"):
         n_close = float(indices["NIFTY"]["close"])
-        implied_gap = round(float(gift["last"]) - n_close, 2)
-        tone = "நேர்மறை உயர்வுடன் (Gap-Up)" if implied_gap > 25 else ("சரிவுடன் (Gap-Down)" if implied_gap < -25 else "சமநிலையான அல்லது லேசான நகர்வுடன்")
-        lines.append(
-            f"- **GIFT நிஃப்டி அறிகுறி:** {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%; நேரம் {gift['timestamp_ist']} IST) — நிஃப்டி 50 முந்தைய முடிவான {fmt_num(n_close)}-ஐ விட **{tone}** ({fmt_signed(implied_gap)} புள்ளிகள்) தொடக்கம் எதிர்பார்க்கப்படுகிறது."
-        )
+        if gift.get("is_pre_market"):
+            implied_gap = round(float(gift["last"]) - n_close, 2)
+            tone = "நேர்மறை உயர்வுடன் (Gap-Up)" if implied_gap > 25 else ("சரிவுடன் (Gap-Down)" if implied_gap < -25 else "சமநிலையான அல்லது லேசான நகர்வுடன்")
+            lines.append(
+                f"- **GIFT நிஃப்டி (காலை நேர முன்னோட்டம்):** இது இந்தியச் சந்தை திறப்பதற்கு முன்பே வெளிநாட்டில் வர்த்தகமாகும் நிஃப்டி குறிப்பு. தற்போது **{fmt_num(gift['last'])}** ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%; நேரம் {gift['timestamp_ist']} IST) அளவில் உள்ளதால், முந்தைய நிஃப்டி முடிவான {fmt_num(n_close)}-ஐ விட **{tone}** ({fmt_signed(implied_gap)} புள்ளிகள்) தொடங்க வாய்ப்புள்ளது."
+            )
+        else:
+            o_val = gift.get("open")
+            o_txt = f"தொடக்கம் {fmt_num(o_val)} / உச்சம் {fmt_num(gift.get('high'))} / தாழ்வு {fmt_num(gift.get('low'))} | " if o_val else ""
+            lines.append(
+                f"- **GIFT நிஃப்டி (நேரடி நிலவரம், நேரம் {gift['timestamp_ist']} IST):** {o_txt}தற்போதைய விலை **{fmt_num(gift['last'])}** ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%). *(குறிப்பு: காலை 8:30 மணிக்கு தானியங்கியாக இயங்கும் அறிக்கையில் சந்தை திறக்கும் முந்தைய விலை நேராகப் பதிவாகும்; மதிய நேரப் பரிசோதனையில் நேரடி விலையே வரும்.)*"
+            )
+        if open_est:
+            est_bits = []
+            for sym, lbl in (("NIFTY", "நிஃப்டி 50"), ("BANKNIFTY", "பேங்க் நிஃப்டி"), ("SENSEX", "பிஎஸ்இ சென்செக்ஸ்")):
+                e = open_est.get(sym)
+                if e:
+                    est_bits.append(f"**{lbl}:** சுமார் {fmt_num(e['estimated_open_low'], 0)} – {fmt_num(e['estimated_open_high'], 0)} ({fmt_signed(e['implied_gap_pts'], 0)} புள்ளிகள் / {fmt_signed(e['implied_gap_pct'])}%)")
+            if est_bits:
+                lines.append("- **மூன்று குறியீடுகளுக்கான தொடக்க வரம்பு (மதிப்பீடு):** " + " | ".join(est_bits) + ".")
     else:
         lines.append("- **GIFT நிஃப்டி அறிகுறி:** நேரடி GIFT நிஃப்டி தரவு கிடைக்கவில்லை; காலை 9:07 IST முன்-திறப்பு நிலையையும் கீழே உள்ள ஃபியூச்சர்ஸ் நிலைகளையும் கவனிக்கவும்.")
 
@@ -533,12 +609,12 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
         sec_ce = f"; அடுத்த கால் சுவர் {z['ce_total_2']['strike']:,} CE ({fmt_oi_abs_ta(z['ce_total_2']['oi'])})" if z.get("ce_total_2") else ""
 
         lines.extend([
-            f"**{lbl} (காலாவதி: {z['expiry']}) — தெளிவான 5-மண்டல நிலைகள்**",
-            f"- **மேக்ஸ் பெயின் (Max Pain):** **{z['max_pain']:,}** | PCR **{z['pcr']:.2f}** — {pin_note}",
-            f"- **விற்பனையாளர் ஆதரவு (Seller Support):** **{z['seller_support_band']}** — அதிக புதிய புட் OI சேர்க்கை **{z['pe_fresh_act']['strike']:,} PE** ({fmt_oi_ta(z['pe_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['pe_fresh_act']['oi'])}){wing_pe} மற்றும் ATM ஸ்ட்ராடில் கீழ் பிரேக்ஈவன் (**{fmt_num(z['straddle_lower_be'])}**).",
-            f"- **DII வலுவான ஆதரவு (DII Strong Support):** **{z['pe_total']['strike']:,}** — அதிகபட்ச மொத்த புட் OI **{z['pe_total']['strike']:,} PE** ({fmt_oi_abs_ta(z['pe_total']['oi'])}){sec_pe}; {z['dii_ctx_ta']} பின்னணியுடன் கூடிய ஆழமான ஆதரவு.",
-            f"- **உடனடி எதிர்ப்பு (Resistance):** **{z['resistance_band']}** — ATM ஸ்ட்ராடில் மேல் பிரேக்ஈவன் (**{fmt_num(z['straddle_upper_be'])}**) மற்றும் அதிக புதிய கால் OI சேர்க்கை **{z['ce_fresh_act']['strike']:,} CE** ({fmt_oi_ta(z['ce_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['ce_fresh_act']['oi'])}){wing_ce}.",
-            f"- **வலுவான எதிர்ப்பு (Strong Resistance):** **{z['ce_total']['strike']:,}** — அதிகபட்ச மொத்த கால் OI சுவர் **{z['ce_total']['strike']:,} CE** ({fmt_oi_abs_ta(z['ce_total']['oi'])}){sec_ce}; பிரேக்அவுட் தடை.",
+            f"**{lbl} (காலாவதி: {z['expiry']}) — தெளிவான 5-மண்டல நிலைகள் (எளிமையான அர்த்தத்துடன்)**",
+            f"- **மேக்ஸ் பெயின் (Max Pain):** **{z['max_pain']:,}** | PCR **{z['pcr']:.2f}** — ஆப்ஷன் விற்பனையாளர்களுக்கு மிகக் குறைந்த நஷ்டம் ஏற்படும் இடம். {pin_note}",
+            f"- **விற்பனையாளர் ஆதரவு (Seller Support):** **{z['seller_support_band']}** — புதியதாக அதிக புட் ஆப்ஷன்கள் விற்கப்பட்ட இடம் (**{z['pe_fresh_act']['strike']:,} PE**, {fmt_oi_ta(z['pe_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['pe_fresh_act']['oi'])}){wing_pe}. இதன் கீழ் (ஸ்ட்ராடில் பிரேக்ஈவன் **{fmt_num(z['straddle_lower_be'])}**) சென்றால் விற்பனையாளர்கள் தப்பிக்க விற்பதால் சரிவு வேகமாகலாம்.",
+            f"- **DII வலுவான ஆதரவு (DII Strong Support):** **{z['pe_total']['strike']:,}** — அதிகபட்ச மொத்த புட் OI தளம் (**{z['pe_total']['strike']:,} PE**, {fmt_oi_abs_ta(z['pe_total']['oi'])}){sec_pe}. விலை இங்கே வந்தால் உள்நாட்டு நிறுவனங்கள் (DII) போன்ற பெரிய முதலீட்டாளர்கள் வாங்கி சந்தையைத் தாங்கும் வாய்ப்பு அதிகம் ({z['dii_ctx_ta']}).",
+            f"- **உடனடி எதிர்ப்பு (Resistance):** **{z['resistance_band']}** — ATM ஸ்ட்ராடில் மேல் வரம்பு (**{fmt_num(z['straddle_upper_be'])}**) மற்றும் புதிய கால் OI சேர்க்கை (**{z['ce_fresh_act']['strike']:,} CE**, {fmt_oi_ta(z['ce_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['ce_fresh_act']['oi'])}){wing_ce}. முதல் தடவை இங்கே செல்லும்போது லாபப் பதிவு (selling) வர வாய்ப்புள்ளது.",
+            f"- **வலுவான எதிர்ப்பு (Strong Resistance):** **{z['ce_total']['strike']:,}** — அதிகபட்ச மொத்த கால் OI சுவர் (**{z['ce_total']['strike']:,} CE**, {fmt_oi_abs_ta(z['ce_total']['oi'])}){sec_ce}. இதைத் தாண்டி நிலைத்தால் மட்டுமே பெரிய அளவிலான ஏற்றம் (breakout / short-covering) எதிர்பார்க்கலாம்.",
         ])
 
     # Section 4
@@ -569,10 +645,32 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
         fii = fii_dii["fii"]
         dii = fii_dii["dii"]
         lines.append(
-            f"- **FII / DII பண வரவு (தற்காலிக தரவு, {fii_dii.get('date', eod)}):** FII நிகரம் **{fmt_signed(fii['net_cr'])} கோடி** (வாங்குதல் ₹{fmt_num(fii['buy_cr'])} கோடி / விற்பனை ₹{fmt_num(fii['sell_cr'])} கோடி) | DII நிகரம் **{fmt_signed(dii['net_cr'])} கோடி** (வாங்குதல் ₹{fmt_num(dii['buy_cr'])} கோடி / விற்பனை ₹{fmt_num(dii['sell_cr'])} கோடி)."
+            f"- **FII / DII பண வரவு (தற்காலிக தரவு, {fii_dii.get('date', eod)}):** வெளிநாட்டு நிறுவனங்கள் (FII) நிகரம் **{fmt_signed(fii['net_cr'])} கோடி** (வாங்குதல் ₹{fmt_num(fii['buy_cr'])} கோடி / விற்பனை ₹{fmt_num(fii['sell_cr'])} கோடி) | உள்நாட்டு நிறுவனங்கள் (DII) நிகரம் **{fmt_signed(dii['net_cr'])} கோடி** (வாங்குதல் ₹{fmt_num(dii['buy_cr'])} கோடி / விற்பனை ₹{fmt_num(dii['sell_cr'])} கோடி). எளிமையாக: FII மற்றும் DII இருவரும் வாங்கும் போது சந்தை வலிமையாக இருக்கும்; ஒருவருக்கொருவர் எதிராக இருக்கும்போது ஏற்ற இறக்கம் (volatility) அதிகமாக இருக்கும்."
         )
     else:
         lines.append("- **FII / DII பண வரவு:** தற்காலிக FII/DII தரவு கிடைக்கவில்லை.")
+
+    if part_oi.get("available") and part_oi.get("participants", {}).get("FII"):
+        pts = part_oi["participants"]
+        f_net = pts["FII"]["fut_idx_net"]
+        d_net = pts.get("DII", {}).get("fut_idx_net", 0)
+        c_net = pts.get("Client", {}).get("fut_idx_net", 0)
+        p_net = pts.get("Pro", {}).get("fut_idx_net", 0)
+        explain_ta = (
+            "இதன் அர்த்தம்: வெளிநாட்டு நிறுவனங்கள் இன்னும் சந்தை குறையும் என்ற பாதுகாப்பு (hedge/short) நிலையில் அதிக ஒப்பந்தங்களை வைத்துள்ளன."
+            if f_net < 0
+            else "இதன் அர்த்தம்: வெளிநாட்டு நிறுவனங்கள் சந்தை உயரும் என்ற நம்பிக்கையில் (long) அதிக ஒப்பந்தங்களை வைத்துள்ளன."
+        )
+        lines.append(
+            f"- **FII இன்டெக்ஸ் ஃபியூச்சர்ஸ் நிலை ({part_oi['date']} EOD):** FII **{fmt_oi_ta(f_net)} ஒப்பந்தங்கள்** | DII {fmt_oi_ta(d_net)} | Pro {fmt_oi_ta(p_net)} | சில்லறை முதலீட்டாளர்கள் (Client) {fmt_oi_ta(c_net)}. {explain_ta}"
+        )
+
+    if headlines:
+        bbc_cnt = sum(1 for h in headlines if "BBC" in h["source"])
+        et_cnt = sum(1 for h in headlines if "ET" in h["source"])
+        lines.append(
+            f"- **உலக மற்றும் சந்தைச் செய்திகள் (தாக்கம்):** இன்று பிபிசி உலகச் செய்திகள் ({bbc_cnt}) மற்றும் எகனாமிக் டைம்ஸ் சந்தைச் செய்திகள் ({et_cnt}) ஆகியவற்றிலிருந்து முக்கிய தலைப்புகள் மேலுள்ள ஆங்கிலப் பகுதியில் இணைக்கப்பட்டுள்ளன. எளிமையாக: கச்சா எண்ணெய் விலை உயர்வு அல்லது புவிசார் அரசியல் பதற்றம் இருந்தால் பங்குச்சந்தையில் அழுத்தம் வரலாம்; வங்கி/பெரிய நிறுவன நல்ல செய்திகள் இருந்தால் ஆதரவு கிடைக்கும்."
+        )
 
     if ms["is_market_holiday"]:
         lines.append(f"- **அடுத்த அமர்வு முன்னோட்டம் ({ms['next_trading_day']}):** அடுத்த சந்தை திறப்பில் உலகளாவிய அறிகுறிகள் மற்றும் முந்தைய பிவட் நிலைகளை (நிஃப்டி PP {fmt_num(pivots['NIFTY']['PP'])}, பேங்க் நிஃப்டி PP {fmt_num(pivots['BANKNIFTY']['PP'])}, சென்செக்ஸ் PP {fmt_num(pivots['SENSEX']['PP'])}) கவனிக்கவும்.")

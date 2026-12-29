@@ -16,7 +16,8 @@ import os
 import re
 import shutil
 import subprocess
-import urllib.request
+from urllib.request import Request, urlopen
+from xml.etree import ElementTree as ET
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -41,8 +42,8 @@ def http_get(url: str, timeout: int = 25, extra_headers: dict[str, str] | None =
     hdrs = dict(HEADERS)
     if extra_headers:
         hdrs.update(extra_headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    req = Request(url, headers=hdrs)
+    with urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -134,14 +135,17 @@ def fetch_holiday_status(as_of: dt.date) -> dict[str, Any]:
     }
 
 
-def fetch_gift_nifty() -> dict[str, Any]:
+def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
+    now_ist = dt.datetime.now(IST)
+    target_date = as_of or now_ist.date()
+    is_pre_market = now_ist.date() == target_date and now_ist.time() < dt.time(9, 15)
     try:
         html = http_get(MONEYCONTROL_GIFT_URL, timeout=15).decode("utf-8", errors="ignore")
         m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
         if not m:
             m = re.search(r"__NEXT_DATA__[^>]*>(.*?)</script>", html, re.S)
         if not m:
-            return {"available": False, "error": "NEXT_DATA_missing"}
+            raise ValueError("NEXT_DATA_missing")
         props = json.loads(m.group(1))["props"]["pageProps"]
         row = props["consumptionData"]["stockData"]
         last = to_float(row.get("lastprice"))
@@ -151,9 +155,17 @@ def fetch_gift_nifty() -> dict[str, Any]:
         low = to_float(row.get("low"))
         lastupd = str(row.get("lastupd") or "").strip()
         if last <= 0 or prev <= 0:
-            return {"available": False, "error": "invalid_quote"}
+            raise ValueError("invalid_quote")
         chg = round(last - prev, 2)
         pct = round((last - prev) / prev * 100.0, 2)
+        # Check if quote timestamp itself is pre-market (< 09:15 IST)
+        quote_pre_market = is_pre_market
+        try:
+            q_dt = dt.datetime.strptime(lastupd, "%d %b, %Y %H:%M").replace(tzinfo=IST)
+            if q_dt.date() == target_date:
+                quote_pre_market = q_dt.time() < dt.time(9, 15)
+        except Exception:
+            pass
         return {
             "available": True,
             "source": "Moneycontrol GIFT Nifty",
@@ -165,9 +177,151 @@ def fetch_gift_nifty() -> dict[str, Any]:
             "points_change": chg,
             "pct_change": pct,
             "timestamp_ist": lastupd,
+            "is_pre_market": quote_pre_market,
+            "session_phase": "pre_market" if quote_pre_market else "post_open_or_intraday",
+        }
+    except Exception as mc_exc:
+        # Secondary fallback: NSE marketStatus API (giftNifty block)
+        try:
+            ms_raw = json.loads(
+                http_get(
+                    "https://www.nseindia.com/api/marketStatus",
+                    timeout=12,
+                    extra_headers={"Referer": "https://www.nseindia.com/"},
+                ).decode("utf-8")
+            )
+            gn = ms_raw.get("giftnifty") or {}
+            last = to_float(gn.get("LASTPRICE"))
+            chg = to_float(gn.get("DAYCHANGE"))
+            pct = to_float(gn.get("PERCHANGE"))
+            if last > 0:
+                return {
+                    "available": True,
+                    "source": "NSE marketStatus GIFT Nifty (fallback)",
+                    "last": round(last, 2),
+                    "prev_close": round(last - chg, 2),
+                    "open": None,
+                    "high": None,
+                    "low": None,
+                    "points_change": round(chg, 2),
+                    "pct_change": round(pct, 2),
+                    "timestamp_ist": str(gn.get("TIMESTMP") or "").strip(),
+                    "is_pre_market": is_pre_market,
+                    "session_phase": "pre_market" if is_pre_market else "post_open_or_intraday",
+                }
+        except Exception:
+            pass
+        return {"available": False, "error": str(mc_exc), "is_pre_market": is_pre_market}
+
+
+def fetch_participant_oi(eod_date: dt.date) -> dict[str, Any]:
+    """Fetch official NSE Participant-wise OI CSV for FII/DII/Client/Pro Index Futures net contracts."""
+    url = f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{eod_date.strftime('%d%m%Y')}.csv"
+    try:
+        raw = http_get(url, timeout=15).decode("utf-8-sig", errors="replace")
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        if len(lines) < 3:
+            return {"available": False, "error": "short_csv"}
+        rows = list(csv.DictReader(io.StringIO("\n".join(lines[1:]))))
+        participants: dict[str, dict[str, int]] = {}
+        for r in rows:
+            ct = (r.get("Client Type") or "").strip()
+            if ct not in ("FII", "DII", "Client", "Pro"):
+                continue
+            fl = to_int(r.get("Future Index Long"))
+            fs = to_int(r.get("Future Index Short"))
+            cl = to_int(r.get("Option Index Call Long"))
+            cs = to_int(r.get("Option Index Call Short"))
+            pl = to_int(r.get("Option Index Put Long"))
+            ps = to_int(r.get("Option Index Put Short"))
+            participants[ct] = {
+                "fut_idx_long": fl,
+                "fut_idx_short": fs,
+                "fut_idx_net": fl - fs,
+                "opt_idx_call_net": cl - cs,
+                "opt_idx_put_net": pl - ps,
+            }
+        if not participants:
+            return {"available": False, "error": "no_participants"}
+        return {
+            "available": True,
+            "date": eod_date.isoformat(),
+            "source": "NSE Participant-wise OI CSV",
+            "participants": participants,
         }
     except Exception as exc:
         return {"available": False, "error": str(exc)}
+
+
+def fetch_market_headlines(max_items: int = 5) -> list[dict[str, str]]:
+    """Fetch top recent geopolitical and Indian market headlines via key-free RSS."""
+    feeds = [
+        ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+    ]
+    keywords = re.compile(
+        r"(oil|crude|brent|fed|rate|yield|trump|cuba|iran|ukraine|russia|war|tariff|china|nifty|sensex|bank|fii|dii|rupee|inflation|rbi)",
+        re.I,
+    )
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for src, url in feeds:
+        try:
+            xml_bytes = http_get(url, timeout=12)
+            root = ET.fromstring(xml_bytes)
+            picked = 0
+            for item in root.findall("./channel/item"):
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                if not title or title.lower() in seen:
+                    continue
+                if not keywords.search(title):
+                    continue
+                seen.add(title.lower())
+                items.append({"source": src, "title": title, "link": link})
+                picked += 1
+                if picked >= 3 or len(items) >= max_items:
+                    break
+        except Exception:
+            continue
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def estimate_opening_bands(
+    indices: dict[str, dict[str, Any]],
+    gift_nifty: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Estimate implied opening level & range for Nifty 50, Bank Nifty, and BSE Sensex."""
+    out: dict[str, dict[str, Any]] = {}
+    if not gift_nifty.get("available"):
+        return out
+    n_close = float((indices.get("NIFTY") or {}).get("close") or 0.0)
+    if n_close <= 0:
+        return out
+    ref_price = float(gift_nifty["last"]) if gift_nifty.get("is_pre_market") else float(gift_nifty.get("open") or gift_nifty["last"])
+    implied_gap_pts = ref_price - n_close
+    implied_gap_pct = (implied_gap_pts / n_close) * 100.0
+    label = "Pre-market GIFT Nifty" if gift_nifty.get("is_pre_market") else "GIFT Nifty session open reference"
+
+    for sym, half_band in (("NIFTY", 25.0), ("BANKNIFTY", 100.0), ("SENSEX", 100.0)):
+        c = float((indices.get(sym) or {}).get("close") or 0.0)
+        if c <= 0:
+            continue
+        est_pts = round(c * (implied_gap_pct / 100.0), 2)
+        est_lvl = round(c + est_pts, 2)
+        out[sym] = {
+            "reference_used": label,
+            "gift_ref_price": round(ref_price, 2),
+            "prior_close": round(c, 2),
+            "implied_gap_pts": est_pts,
+            "implied_gap_pct": round(implied_gap_pct, 2),
+            "estimated_open": est_lvl,
+            "estimated_open_low": round(est_lvl - half_band, 0),
+            "estimated_open_high": round(est_lvl + half_band, 0),
+        }
+    return out
 
 
 def fetch_fii_dii_flows() -> dict[str, Any]:
@@ -537,8 +691,11 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
                 "weekly_1sigma_pts": weekly_pts,
             }
 
-    gift_nifty = fetch_gift_nifty()
+    gift_nifty = fetch_gift_nifty(as_of=as_of)
+    opening_estimates = estimate_opening_bands(indices, gift_nifty)
     fii_dii = fetch_fii_dii_flows()
+    participant_oi = fetch_participant_oi(eod_date)
+    headlines = fetch_market_headlines(max_items=5)
 
     payload = {
         "generated_at_ist": dt.datetime.now(IST).isoformat(),
@@ -548,7 +705,10 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         "prior_eod_weekday": eod_date.strftime("%A"),
         "market_status": holiday_status,
         "gift_nifty": gift_nifty,
+        "opening_estimates": opening_estimates,
         "fii_dii_cash": fii_dii,
+        "participant_oi": participant_oi,
+        "headlines": headlines,
         "indices": indices,
         "india_vix_implied": {
             "vix_close": vix_close,
