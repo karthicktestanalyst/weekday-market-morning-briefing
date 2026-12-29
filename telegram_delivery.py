@@ -59,10 +59,9 @@ def authenticate(token: str, chat_id: str, expected_bot_id: str = "") -> dict:
     chat = api_get(token, "getChat", {"chat_id": chat_id})
     return {
         "authenticated": True,
-        "bot_username": me.get("username", ""),
         "bot_id_verified": bool(expected_bot_id),
         "chat_type": chat.get("type", ""),
-        "chat_title": chat.get("title", chat.get("username", "configured_chat")),
+        "destination_verified": bool(chat.get("id")),
     }
 
 
