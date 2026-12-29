@@ -253,40 +253,117 @@ def fetch_participant_oi(eod_date: dt.date) -> dict[str, Any]:
         return {"available": False, "error": str(exc)}
 
 
-def fetch_market_headlines(max_items: int = 5) -> list[dict[str, str]]:
-    """Fetch top recent geopolitical and Indian market headlines via key-free RSS."""
-    feeds = [
-        ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
-        ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
-    ]
-    keywords = re.compile(
-        r"(oil|crude|brent|fed|rate|yield|trump|cuba|iran|ukraine|russia|war|tariff|china|nifty|sensex|bank|fii|dii|rupee|inflation|rbi)",
-        re.I,
-    )
-    items: list[dict[str, str]] = []
+def fetch_market_headlines(max_per_bucket: int = 3) -> dict[str, list[dict[str, str]]]:
+    """Fetch categorized recent geopolitical, US/Fed, trade, and Indian market headlines via key-free RSS."""
+    buckets: dict[str, list[tuple[str, str]]] = {
+        "us_fed": [
+            ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+            ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+        ],
+        "geopolitics": [
+            ("BBC Middle East", "https://feeds.bbci.co.uk/news/world/middle_east/rss.xml"),
+            ("BBC Europe", "https://feeds.bbci.co.uk/news/world/europe/rss.xml"),
+            ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ],
+        "india_markets": [
+            ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+        ],
+    }
+    patterns = {
+        "us_fed": re.compile(r"(fed|fomc|treasury|yield|bond|auction|rate|inflation|pce|cpi|dollar|tariff|trade|trump|us\b|chip)", re.I),
+        "geopolitics": re.compile(r"(iran|hormuz|israel|gaza|oil|tanker|russia|ukraine|putin|war|missile|cuba|strike|sanction|china|taiwan)", re.I),
+        "india_markets": re.compile(r"(nifty|sensex|bank|fii|dii|rbi|iip|gdp|rupee|sebi|ipo|result|profit|stake|deal|order|it\b|pharma|realty|auto)", re.I),
+    }
+    out: dict[str, list[dict[str, str]]] = {k: [] for k in buckets}
     seen: set[str] = set()
-    for src, url in feeds:
-        try:
-            xml_bytes = http_get(url, timeout=12)
-            root = ET.fromstring(xml_bytes)
-            picked = 0
-            for item in root.findall("./channel/item"):
-                title = (item.findtext("title") or "").strip()
-                link = (item.findtext("link") or "").strip()
-                if not title or title.lower() in seen:
-                    continue
-                if not keywords.search(title):
-                    continue
-                seen.add(title.lower())
-                items.append({"source": src, "title": title, "link": link})
-                picked += 1
-                if picked >= 3 or len(items) >= max_items:
+    for bucket, feed_list in buckets.items():
+        pat = patterns[bucket]
+        for src, url in feed_list:
+            if len(out[bucket]) >= max_per_bucket:
+                break
+            try:
+                xml_bytes = http_get(url, timeout=12)
+                root = ET.fromstring(xml_bytes)
+                for item in root.findall("./channel/item"):
+                    title = (item.findtext("title") or "").strip()
+                    link = (item.findtext("link") or "").strip()
+                    if not title or title.lower() in seen:
+                        continue
+                    if not pat.search(title):
+                        continue
+                    seen.add(title.lower())
+                    out[bucket].append({"source": src, "title": title, "link": link})
+                    if len(out[bucket]) >= max_per_bucket:
+                        break
+            except Exception:
+                continue
+    return out
+
+
+def fetch_sebi_disclosures(max_items: int = 5) -> dict[str, Any]:
+    """Fetch recent official NSE corporate announcements matching SEBI PIT/SAST, results, deals & trading window."""
+    url = "https://www.nseindia.com/api/corporate-announcements?index=equities"
+    rules = [
+        ("trading window", "Trading Window Notice", "வர்த்தகச் சாளர அறிவிப்பு"),
+        ("takeovers regulations|substantial acquisition", "SAST Disclosure", "SAST பங்கு வாங்குதல் அறிவிப்பு"),
+        ("insider trading", "PIT Insider Disclosure", "PIT உள்நபர் வர்த்தக அறிவிப்பு"),
+        ("financial results", "Financial Results", "காலாண்டு நிதி முடிவு"),
+        ("acquisition|order win|award of order|fund rais", "Deal / Order / Fundraise", "ஒப்பந்தம் / நிதி திரட்டல் அறிவிப்பு"),
+    ]
+    try:
+        rows = json.loads(
+            http_get(url, timeout=12, extra_headers={"Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements"}).decode("utf-8")
+        )
+        items: list[dict[str, str]] = []
+        for row in rows:
+            text = f"{row.get('desc') or ''} {row.get('attchmntText') or ''}".lower()
+            for pat, cat_en, cat_ta in rules:
+                if re.search(pat, text):
+                    items.append({
+                        "symbol": str(row.get("symbol") or "").strip(),
+                        "timestamp": str(row.get("an_dt") or "").strip(),
+                        "category_en": cat_en,
+                        "category_ta": cat_ta,
+                        "desc": str(row.get("desc") or "").strip()[:120],
+                    })
                     break
-        except Exception:
-            continue
-        if len(items) >= max_items:
-            break
-    return items
+            if len(items) >= max_items:
+                break
+        return {"available": True, "source": "NSE Corporate Announcements", "items": items}
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "items": []}
+
+
+def fetch_bulk_block_deals(max_items: int = 4) -> dict[str, Any]:
+    """Fetch latest official NSE Bulk & Block Deals summarized by value (Rs Cr)."""
+    url = "https://www.nseindia.com/api/snapshot-capital-market-largedeal"
+    try:
+        raw = json.loads(
+            http_get(url, timeout=12, extra_headers={"Referer": "https://www.nseindia.com/market-data/large-deals"}).decode("utf-8")
+        )
+        as_on = str(raw.get("as_on_date") or "").strip()
+        deals: list[dict[str, Any]] = []
+        for deal_type, key in (("Bulk", "BULK_DEALS_DATA"), ("Block", "BLOCK_DEALS_DATA")):
+            bucket = []
+            for row in raw.get(key) or []:
+                qty = to_float(row.get("qty"))
+                watp = to_float(row.get("watp"))
+                val_cr = round((qty * watp) / 1e7, 2)
+                if val_cr <= 0:
+                    continue
+                bucket.append({
+                    "type": deal_type,
+                    "symbol": str(row.get("symbol") or "").strip(),
+                    "side": str(row.get("buySell") or "").strip(),
+                    "date": str(row.get("date") or as_on).strip(),
+                    "value_cr": val_cr,
+                    "client": str(row.get("clientName") or "").strip()[:45],
+                })
+            bucket.sort(key=lambda x: x["value_cr"], reverse=True)
+            deals.extend(bucket[: max_items // 2])
+        return {"available": True, "as_on_date": as_on, "source": "NSE Large Deals", "items": deals}
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "items": []}
 
 
 def estimate_opening_bands(
@@ -659,6 +736,12 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
     wti_crude = fetch_yahoo_ohlc("CL%3DF")
     sp500 = fetch_yahoo_ohlc("%5EGSPC")
     nasdaq = fetch_yahoo_ohlc("%5EIXIC")
+    dow = fetch_yahoo_ohlc("%5EDJI")
+    us10y = fetch_yahoo_ohlc("%5ETNX")
+    usdinr = fetch_yahoo_ohlc("INR%3DX")
+    gold = fetch_yahoo_ohlc("GC%3DF")
+    hang_seng = fetch_yahoo_ohlc("%5EHSI")
+    ftse = fetch_yahoo_ohlc("%5EFTSE")
 
     nifty_chain = analyze_option_chain(nse_fo_rows, "NIFTY", as_of, indices.get("NIFTY", {}).get("close"))
     banknifty_chain = analyze_option_chain(nse_fo_rows, "BANKNIFTY", as_of, indices.get("BANKNIFTY", {}).get("close"))
@@ -695,7 +778,9 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
     opening_estimates = estimate_opening_bands(indices, gift_nifty)
     fii_dii = fetch_fii_dii_flows()
     participant_oi = fetch_participant_oi(eod_date)
-    headlines = fetch_market_headlines(max_items=5)
+    headlines_by_topic = fetch_market_headlines(max_per_bucket=3)
+    sebi_disclosures = fetch_sebi_disclosures(max_items=5)
+    bulk_block_deals = fetch_bulk_block_deals(max_items=4)
 
     payload = {
         "generated_at_ist": dt.datetime.now(IST).isoformat(),
@@ -708,7 +793,9 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         "opening_estimates": opening_estimates,
         "fii_dii_cash": fii_dii,
         "participant_oi": participant_oi,
-        "headlines": headlines,
+        "headlines_by_topic": headlines_by_topic,
+        "sebi_disclosures": sebi_disclosures,
+        "bulk_block_deals": bulk_block_deals,
         "indices": indices,
         "india_vix_implied": {
             "vix_close": vix_close,
@@ -727,6 +814,12 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         "global_cues": {
             "sp500": sp500,
             "nasdaq": nasdaq,
+            "dow": dow,
+            "us10y": us10y,
+            "usdinr": usdinr,
+            "gold": gold,
+            "hang_seng": hang_seng,
+            "ftse": ftse,
         },
         "crude_oil": {
             "brent": brent_crude,

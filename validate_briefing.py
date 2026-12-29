@@ -47,6 +47,10 @@ def validate_report_markdown(report_path: Path) -> None:
         "India VIX",
         "Crude Oil",
         "FII / DII",
+        "US Equities, Treasury Yields",
+        "Geopolitics",
+        "SEBI Disclosures",
+        "Other Global Markets",
     ):
         if req not in en_part:
             raise AssertionError(f"English section missing required element: {req}")
@@ -63,6 +67,10 @@ def validate_report_markdown(report_path: Path) -> None:
         "இந்தியா VIX",
         "கச்சா எண்ணெய்",
         "FII / DII",
+        "அமெரிக்கப் பங்குகள்",
+        "உலக அரசியல்",
+        "SEBI",
+        "மற்ற உலகச் சந்தைகள்",
     ):
         if req_ta not in ta_part:
             raise AssertionError(f"Tamil section missing required element: {req_ta}")

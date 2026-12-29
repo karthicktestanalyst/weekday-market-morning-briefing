@@ -226,7 +226,9 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
     gift = data["gift_nifty"]
     open_est = data.get("opening_estimates") or {}
     part_oi = data.get("participant_oi") or {}
-    headlines = data.get("headlines") or []
+    headlines_by_topic = data.get("headlines_by_topic") or {}
+    sebi = data.get("sebi_disclosures") or {}
+    deals = data.get("bulk_block_deals") or {}
 
     lines.append("### 1. Expected Open & Prior Session Close")
     if gift.get("available"):
@@ -407,10 +409,71 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
             f"- **FII Index Futures Positioning ({part_oi['date']} EOD):** FII **{fmt_oi_en(f_net)} contracts** ({f_tone}) | DII {fmt_oi_en(d_net)} | Pro {fmt_oi_en(p_net)} | Retail Clients {fmt_oi_en(c_net)}."
         )
 
-    if headlines:
-        lines.append("- **Top Global & Market Headlines:**")
-        for h in headlines:
-            lines.append(f"  - [{h['source']}] {h['title']}")
+    # Section 5: US Stocks, Treasury Yields & Policy
+    lines.extend([
+        "",
+        "### 5. US Equities, Treasury Yields & Policy",
+    ])
+    us_line = []
+    for key, lbl in (("sp500", "S&P 500"), ("nasdaq", "Nasdaq"), ("dow", "Dow Jones"), ("us10y", "US 10Y Yield (%)")):
+        g = gc.get(key) or {}
+        if g.get("close"):
+            sfx = "%" if key == "us10y" else ""
+            us_line.append(f"**{lbl}:** {fmt_num(g['close'])}{sfx} ({fmt_signed(g.get('pct_change'))}%)")
+    if us_line:
+        lines.append("- " + " | ".join(us_line))
+    for h in headlines_by_topic.get("us_fed") or []:
+        lines.append(f"- [{h['source']}] {h['title']}")
+    if not us_line and not (headlines_by_topic.get("us_fed")):
+        lines.append("- No verified US equity/yield update available at generation time.")
+
+    # Section 6: Geopolitics (Iran-US, Russia-Ukraine & Global Risk)
+    lines.extend([
+        "",
+        "### 6. Geopolitics (Iran–US, Russia–Ukraine & Global Risk)",
+    ])
+    geo_items = headlines_by_topic.get("geopolitics") or []
+    if geo_items:
+        for h in geo_items:
+            lines.append(f"- [{h['source']}] {h['title']}")
+    else:
+        lines.append("- No major new geopolitical headline matched the automated RSS window.")
+
+    # Section 7: Trade, FX & SEBI PIT/SAST / Bulk & Block Deals
+    lines.extend([
+        "",
+        "### 7. Trade, USD/INR & SEBI Disclosures / Bulk & Block Deals",
+    ])
+    fx = gc.get("usdinr") or {}
+    if fx.get("close"):
+        lines.append(f"- **USD/INR:** ₹{fmt_num(fx['close'])} ({fmt_signed(fx.get('pct_change'))}%) — higher USD/INR typically weighs on FII equity flows while supporting IT/export earners.")
+    sebi_items = sebi.get("items") or []
+    if sebi_items:
+        lines.append("- **Recent NSE/SEBI Disclosures (PIT / SAST / Results / Orders):**")
+        for s in sebi_items:
+            lines.append(f"  - **{s['symbol']}** — {s['category_en']} ({s['timestamp']}): {s['desc']}")
+    else:
+        lines.append("- **NSE/SEBI Disclosures:** Live exchange announcement feed unavailable or no matching PIT/SAST filings in latest batch.")
+    deal_items = deals.get("items") or []
+    if deal_items:
+        lines.append(f"- **Latest Bulk & Block Deals (as on {deals.get('as_on_date', eod)}):**")
+        for d in deal_items:
+            lines.append(f"  - **{d['symbol']}** ({d['type']} {d['side']}): ₹{fmt_num(d['value_cr'])} Cr — {d['client']}")
+
+    # Section 8: Other Global Markets, Gold & Indian Market Movers
+    lines.extend([
+        "",
+        "### 8. Other Global Markets, Gold & Indian Market News",
+    ])
+    gm_line = []
+    for key, lbl in (("hang_seng", "Hang Seng"), ("ftse", "FTSE 100"), ("gold", "Gold (USD/oz)")):
+        g = gc.get(key) or {}
+        if g.get("close"):
+            gm_line.append(f"**{lbl}:** {fmt_num(g['close'])} ({fmt_signed(g.get('pct_change'))}%)")
+    if gm_line:
+        lines.append("- " + " | ".join(gm_line))
+    for h in headlines_by_topic.get("india_markets") or []:
+        lines.append(f"- [{h['source']}] {h['title']}")
 
     if ms["is_market_holiday"]:
         lines.append(f"- **Next-Session Outlook ({ms['next_trading_day']}):** Watch global cues and prior Pivot levels (Nifty PP {fmt_num(pivots['NIFTY']['PP'])}, Bank Nifty PP {fmt_num(pivots['BANKNIFTY']['PP'])}, Sensex PP {fmt_num(pivots['SENSEX']['PP'])}) at next market open.")
@@ -460,7 +523,9 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
 
     open_est = data.get("opening_estimates") or {}
     part_oi = data.get("participant_oi") or {}
-    headlines = data.get("headlines") or []
+    headlines_by_topic = data.get("headlines_by_topic") or {}
+    sebi = data.get("sebi_disclosures") or {}
+    deals = data.get("bulk_block_deals") or {}
 
     # Beginner-friendly overview box (NOT a literal translation of English)
     nifty_pcr = zones["NIFTY"].get("pcr") if zones["NIFTY"].get("available") else None
@@ -665,12 +730,85 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
             f"- **FII இன்டெக்ஸ் ஃபியூச்சர்ஸ் நிலை ({part_oi['date']} EOD):** FII **{fmt_oi_ta(f_net)} ஒப்பந்தங்கள்** | DII {fmt_oi_ta(d_net)} | Pro {fmt_oi_ta(p_net)} | சில்லறை முதலீட்டாளர்கள் (Client) {fmt_oi_ta(c_net)}. {explain_ta}"
         )
 
-    if headlines:
-        bbc_cnt = sum(1 for h in headlines if "BBC" in h["source"])
-        et_cnt = sum(1 for h in headlines if "ET" in h["source"])
-        lines.append(
-            f"- **உலக மற்றும் சந்தைச் செய்திகள் (தாக்கம்):** இன்று பிபிசி உலகச் செய்திகள் ({bbc_cnt}) மற்றும் எகனாமிக் டைம்ஸ் சந்தைச் செய்திகள் ({et_cnt}) ஆகியவற்றிலிருந்து முக்கிய தலைப்புகள் மேலுள்ள ஆங்கிலப் பகுதியில் இணைக்கப்பட்டுள்ளன. எளிமையாக: கச்சா எண்ணெய் விலை உயர்வு அல்லது புவிசார் அரசியல் பதற்றம் இருந்தால் பங்குச்சந்தையில் அழுத்தம் வரலாம்; வங்கி/பெரிய நிறுவன நல்ல செய்திகள் இருந்தால் ஆதரவு கிடைக்கும்."
+    # Section 5 (Tamil beginner-friendly): US Stocks, Treasury Yields & Policy
+    lines.extend([
+        "",
+        "### 5. அமெரிக்கப் பங்குகள், பத்திர மகசூல் மற்றும் வட்டி விகிதக் குறிப்புகள்",
+    ])
+    us_ta = []
+    for key, lbl in (("sp500", "S&P 500"), ("nasdaq", "Nasdaq"), ("dow", "Dow Jones"), ("us10y", "அமெரிக்க 10Y பத்திர மகசூல்")):
+        g = gc.get(key) or {}
+        if g.get("close"):
+            sfx = "%" if key == "us10y" else ""
+            us_ta.append(f"**{lbl}:** {fmt_num(g['close'])}{sfx} ({fmt_signed(g.get('pct_change'))}%)")
+    if us_ta:
+        lines.append("- " + " | ".join(us_ta))
+    us10y_val = (gc.get("us10y") or {}).get("close")
+    if us10y_val:
+        y_note = (
+            "பத்திர மகசூல் 4.5%–5% அருகில் அதிகமாக இருந்தால், அமெரிக்க வட்டி விகிதம் அதிகமாகவே இருக்கும் என்று அர்த்தம்; இதனால் இந்தியப் பங்குகளில் அந்நிய முதலீடு (FII) கொஞ்சம் தயங்கும்."
+            if float(us10y_val) >= 4.5
+            else "பத்திர மகசூல் மிதமாக இருப்பதால் பங்குச்சந்தைகளுக்கு பெரிய வட்டி அழுத்தம் இல்லை."
         )
+        lines.append(f"- **எளிமையான அர்த்தம்:** {y_note}")
+    us_cnt = len(headlines_by_topic.get("us_fed") or [])
+    if us_cnt:
+        lines.append(f"- மேலுள்ள ஆங்கிலப் பகுதியில் அமெரிக்க ஃபெட்/வட்டி/கருவூலச் செய்திகள் ({us_cnt}) இணைக்கப்பட்டுள்ளன.")
+
+    # Section 6 (Tamil beginner-friendly): Geopolitics
+    lines.extend([
+        "",
+        "### 6. உலக அரசியல் மற்றும் போர்ப் பதற்றங்கள் (ஈரான்–அமெரிக்கா, ரஷ்யா–உக்ரைன்)",
+    ])
+    geo_cnt = len(headlines_by_topic.get("geopolitics") or [])
+    lines.append(
+        f"- **நிலைமை:** இன்று முக்கிய உலக அரசியல் / போர் / கச்சா எண்ணெய் சார்ந்த {geo_cnt} தலைப்புகள் ஆங்கிலப் பகுதியில் இணைக்கப்பட்டுள்ளன."
+        if geo_cnt
+        else "- **நிலைமை:** தற்போதைய செய்தித் தொகுப்பில் புதிய பெரிய உலக அரசியல் அதிர்ச்சி செய்தி இல்லை."
+    )
+    lines.append("- **முதலீட்டாளர்களுக்கான அர்த்தம்:** மத்திய கிழக்கு (ஈரான்–அமெரிக்கா / ஹார்முஸ்) அல்லது ரஷ்யா–உக்ரைன் பதற்றம் அதிகரித்தால் கச்சா எண்ணெய் விலை உயரும்; இந்தியா பெரும்பாலான எண்ணெயை இறக்குமதி செய்வதால், எண்ணெய் விலை உயர்வு நமது சந்தைக்கு எதிர்மறையாக இருக்கும்.")
+
+    # Section 7 (Tamil beginner-friendly): FX, SEBI PIT/SAST & Bulk/Block Deals
+    lines.extend([
+        "",
+        "### 7. ரூபாய் மதிப்பு, SEBI அறிவிப்புகள் மற்றும் பெரிய பங்குப் பரிவர்த்தனைகள் (Bulk/Block Deals)",
+    ])
+    fx = gc.get("usdinr") or {}
+    if fx.get("close"):
+        lines.append(
+            f"- **அமெரிக்க டாலருக்கு நிகரான ரூபாய் (USD/INR):** ₹{fmt_num(fx['close'])} ({fmt_signed(fx.get('pct_change'))}%). *எளிமையாக:* டாலர் வலுப்பெற்று ரூபாய் பலவீனமானால் அந்நிய முதலீடு வெளியேறும் அபாயம் கூடும்; ஆனால் IT மற்றும் ஏற்றுமதி நிறுவனங்களுக்கு இது சாதகம்."
+        )
+    sebi_items = sebi.get("items") or []
+    if sebi_items:
+        lines.append("- **சமீபத்திய NSE/SEBI நிறுவன அறிவிப்புகள்:**")
+        for s in sebi_items:
+            lines.append(f"  - **{s['symbol']}** — {s['category_ta']} ({s['timestamp']})")
+        lines.append("  - *(PIT = நிறுவன உள்நபர்கள் பங்கு வாங்குதல்/விற்றல்; SAST = பெரிய பங்கு வாங்குதல்/கையகப்படுத்தல்; Trading Window = காலாண்டு முடிவுகளுக்கு முன் உள்ள தடைக்காலம்.)*")
+    else:
+        lines.append("- **SEBI அறிவிப்புகள்:** இந்த நேரத்தில் புதிய PIT/SAST அறிவிப்பு தரவு கிடைக்கவில்லை.")
+    deal_items = deals.get("items") or []
+    if deal_items:
+        lines.append(f"- **பெரிய பரிவர்த்தனைகள் — Bulk / Block Deals ({deals.get('as_on_date', eod)}):**")
+        for d in deal_items:
+            side_ta = "வாங்குதல்" if "BUY" in d["side"].upper() else ("விற்பனை" if "SELL" in d["side"].upper() else d["side"])
+            lines.append(f"  - **{d['symbol']}** ({d['type']} {side_ta}): ₹{fmt_num(d['value_cr'])} கோடி — {d['client']}")
+
+    # Section 8 (Tamil beginner-friendly): Other Global Markets, Gold & Domestic News
+    lines.extend([
+        "",
+        "### 8. மற்ற உலகச் சந்தைகள், தங்கம் மற்றும் இந்தியச் சந்தைச் செய்திகள்",
+    ])
+    gm_ta = []
+    for key, lbl in (("hang_seng", "ஹாங் செங் (ஆசியா)"), ("ftse", "FTSE 100 (ஐரோப்பா)"), ("gold", "தங்கம் (டாலர்/அவுன்ஸ்)")):
+        g = gc.get(key) or {}
+        if g.get("close"):
+            gm_ta.append(f"**{lbl}:** {fmt_num(g['close'])} ({fmt_signed(g.get('pct_change'))}%)")
+    if gm_ta:
+        lines.append("- " + " | ".join(gm_ta))
+    lines.append("- **எளிமையான அர்த்தம்:** ஆசிய, ஐரோப்பிய சந்தைகள் பச்சை நிறத்தில் இருந்தால் காலை தொடக்கத்திற்கு ஆதரவு கிடைக்கும்; தங்கம் விலை வேகமாக உயர்ந்தால் உலக முதலீட்டாளர்கள் பாதுகாப்பான முதலீட்டை நாடுகிறார்கள் (சந்தையில் பயம் உள்ளது) என்று அர்த்தம்.")
+    ind_cnt = len(headlines_by_topic.get("india_markets") or [])
+    if ind_cnt:
+        lines.append(f"- இன்று முக்கிய இந்தியச் சந்தை / துறை சார்ந்த {ind_cnt} தலைப்புகள் ஆங்கிலப் பகுதியில் இணைக்கப்பட்டுள்ளன.")
 
     if ms["is_market_holiday"]:
         lines.append(f"- **அடுத்த அமர்வு முன்னோட்டம் ({ms['next_trading_day']}):** அடுத்த சந்தை திறப்பில் உலகளாவிய அறிகுறிகள் மற்றும் முந்தைய பிவட் நிலைகளை (நிஃப்டி PP {fmt_num(pivots['NIFTY']['PP'])}, பேங்க் நிஃப்டி PP {fmt_num(pivots['BANKNIFTY']['PP'])}, சென்செக்ஸ் PP {fmt_num(pivots['SENSEX']['PP'])}) கவனிக்கவும்.")
