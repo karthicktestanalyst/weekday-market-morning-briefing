@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""
+Deterministic EOD Market Data, Holiday Calendar, Pre-Market Cue & Tamil PDF Engine
+for the Weekday Indian Market Morning Briefing (Nifty 50, Bank Nifty, BSE Sensex).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import urllib.request
+import zipfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "*/*",
+}
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+UPSTOX_HOLIDAYS_URL = "https://api.upstox.com/v2/market/holidays"
+MONEYCONTROL_GIFT_URL = "https://www.moneycontrol.com/live-index/gift-nifty"
+NSE_FIIDII_URL = "https://www.nseindia.com/api/fiidiiTradeReact"
+
+
+def http_get(url: str, timeout: int = 25, extra_headers: dict[str, str] | None = None) -> bytes:
+    hdrs = dict(HEADERS)
+    if extra_headers:
+        hdrs.update(extra_headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def to_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    s = str(val).strip().replace(",", "")
+    if not s or s == "-":
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        return default
+
+
+def to_int(val: Any, default: int = 0) -> int:
+    return int(round(to_float(val, float(default))))
+
+
+def compute_pivots(high: float, low: float, close: float) -> dict[str, float]:
+    pp = (high + low + close) / 3.0
+    r1 = 2.0 * pp - low
+    s1 = 2.0 * pp - high
+    r2 = pp + (high - low)
+    s2 = pp - (high - low)
+    r3 = high + 2.0 * (pp - low)
+    s3 = low - 2.0 * (high - pp)
+    return {
+        "S3": round(s3, 2),
+        "S2": round(s2, 2),
+        "S1": round(s1, 2),
+        "PP": round(pp, 2),
+        "R1": round(r1, 2),
+        "R2": round(r2, 2),
+        "R3": round(r3, 2),
+    }
+
+
+def fetch_holiday_status(as_of: dt.date) -> dict[str, Any]:
+    calendar: dict[str, dict[str, Any]] = {}
+    source = "weekday_fallback"
+    try:
+        raw = json.loads(http_get(UPSTOX_HOLIDAYS_URL, timeout=15).decode("utf-8"))
+        for row in raw.get("data") or []:
+            if row.get("date"):
+                calendar[row["date"]] = row
+        if calendar:
+            source = UPSTOX_HOLIDAYS_URL
+    except Exception:
+        pass
+
+    def is_open_exchange(day: dt.date, exchange: str) -> bool:
+        entry = calendar.get(day.isoformat(), {})
+        open_ex = {x.get("exchange") for x in (entry.get("open_exchanges") or [])}
+        closed_ex = set(entry.get("closed_exchanges") or [])
+        if exchange in open_ex:
+            return True
+        return day.weekday() < 5 and exchange not in closed_ex
+
+    nse_open = is_open_exchange(as_of, "NSE")
+    bse_open = is_open_exchange(as_of, "BSE")
+    is_trading_day = nse_open or bse_open
+
+    entry = calendar.get(as_of.isoformat(), {})
+    reason = ""
+    if not is_trading_day:
+        if entry.get("description"):
+            reason = str(entry["description"])
+        elif as_of.weekday() >= 5:
+            reason = f"Weekend ({as_of.strftime('%A')})"
+        else:
+            reason = "NSE/BSE Trading Holiday"
+
+    next_day = as_of + dt.timedelta(days=1)
+    for _ in range(14):
+        if is_open_exchange(next_day, "NSE") or is_open_exchange(next_day, "BSE"):
+            break
+        next_day += dt.timedelta(days=1)
+
+    return {
+        "is_trading_day": is_trading_day,
+        "is_market_holiday": not is_trading_day,
+        "nse_open": nse_open,
+        "bse_open": bse_open,
+        "closure_reason": reason,
+        "next_trading_day": next_day.isoformat(),
+        "next_trading_weekday": next_day.strftime("%A"),
+        "calendar_source": source,
+    }
+
+
+def fetch_gift_nifty() -> dict[str, Any]:
+    try:
+        html = http_get(MONEYCONTROL_GIFT_URL, timeout=15).decode("utf-8", errors="ignore")
+        m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+        if not m:
+            m = re.search(r"__NEXT_DATA__[^>]*>(.*?)</script>", html, re.S)
+        if not m:
+            return {"available": False, "error": "NEXT_DATA_missing"}
+        props = json.loads(m.group(1))["props"]["pageProps"]
+        row = props["consumptionData"]["stockData"]
+        last = to_float(row.get("lastprice"))
+        prev = to_float(row.get("prevclose"))
+        opening = to_float(row.get("open"))
+        high = to_float(row.get("high"))
+        low = to_float(row.get("low"))
+        lastupd = str(row.get("lastupd") or "").strip()
+        if last <= 0 or prev <= 0:
+            return {"available": False, "error": "invalid_quote"}
+        chg = round(last - prev, 2)
+        pct = round((last - prev) / prev * 100.0, 2)
+        return {
+            "available": True,
+            "source": "Moneycontrol GIFT Nifty",
+            "last": round(last, 2),
+            "prev_close": round(prev, 2),
+            "open": round(opening, 2),
+            "high": round(high, 2),
+            "low": round(low, 2),
+            "points_change": chg,
+            "pct_change": pct,
+            "timestamp_ist": lastupd,
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+
+
+def fetch_fii_dii_flows() -> dict[str, Any]:
+    try:
+        raw = json.loads(
+            http_get(
+                NSE_FIIDII_URL,
+                timeout=15,
+                extra_headers={"Referer": "https://www.nseindia.com/reports/fii-dii"},
+            ).decode("utf-8")
+        )
+        out: dict[str, Any] = {"available": True, "source": "NSE Provisional FII/DII Cash Data"}
+        for row in raw:
+            cat = str(row.get("category") or "").upper()
+            date_str = str(row.get("date") or "").strip()
+            entry = {
+                "date": date_str,
+                "buy_cr": round(to_float(row.get("buyValue")), 2),
+                "sell_cr": round(to_float(row.get("sellValue")), 2),
+                "net_cr": round(to_float(row.get("netValue")), 2),
+            }
+            if "FII" in cat or "FPI" in cat:
+                out["fii"] = entry
+                out["date"] = date_str
+            elif "DII" in cat:
+                out["dii"] = entry
+                out.setdefault("date", date_str)
+        if "fii" in out or "dii" in out:
+            return out
+        return {"available": False, "error": "empty_fiidii"}
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+
+
+def fetch_yahoo_ohlc(symbol: str, target_date: dt.date | None = None, strict_before: dt.date | None = None) -> dict[str, Any] | None:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=15d&interval=1d"
+    try:
+        raw = http_get(url, timeout=15)
+        data = json.loads(raw.decode("utf-8"))
+        res = data["chart"]["result"][0]
+        timestamps = res.get("timestamp") or []
+        quote = res["indicators"]["quote"][0]
+        rows = []
+        for idx, ts in enumerate(timestamps):
+            d_ist = dt.datetime.fromtimestamp(ts, tz=IST).date()
+            if strict_before is not None and d_ist >= strict_before:
+                continue
+            o = quote["open"][idx]
+            h = quote["high"][idx]
+            l = quote["low"][idx]
+            c = quote["close"][idx]
+            if c is None:
+                continue
+            rows.append({
+                "date": d_ist.isoformat(),
+                "open": round(float(o), 2) if o is not None else None,
+                "high": round(float(h), 2) if h is not None else None,
+                "low": round(float(l), 2) if l is not None else None,
+                "close": round(float(c), 2),
+            })
+        if not rows:
+            return None
+        chosen_idx = len(rows) - 1
+        if target_date is not None:
+            iso = target_date.isoformat()
+            for i, r in enumerate(rows):
+                if r["date"] == iso:
+                    chosen_idx = i
+                    break
+        chosen = dict(rows[chosen_idx])
+        if chosen_idx > 0:
+            prev_c = rows[chosen_idx - 1]["close"]
+            chosen["prev_close"] = prev_c
+            chosen["points_change"] = round(chosen["close"] - prev_c, 2)
+            chosen["pct_change"] = round((chosen["close"] - prev_c) / prev_c * 100.0, 2)
+        return chosen
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def find_latest_eod_session(as_of: dt.date, max_lookback: int = 12) -> tuple[dt.date, bytes | None, bytes | None, bytes | None]:
+    """Walk backwards strictly before `as_of` to find the latest published NSE+BSE EOD date."""
+    for offset in range(1, max_lookback + 1):
+        d = as_of - dt.timedelta(days=offset)
+        if d.weekday() >= 5:
+            continue
+        ddmmyyyy = d.strftime("%d%m%Y")
+        yyyymmdd = d.strftime("%Y%m%d")
+        ind_url = f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv"
+        nse_fo_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+        bse_fo_url = f"https://www.bseindia.com/download/BhavCopy/Derivative/BhavCopy_BSE_FO_0_0_0_{yyyymmdd}_F_0000.CSV"
+        ind_bytes = nse_fo_bytes = bse_fo_bytes = None
+        try:
+            ind_bytes = http_get(ind_url, timeout=20)
+        except Exception:
+            ind_bytes = None
+        try:
+            nse_fo_bytes = http_get(nse_fo_url, timeout=25)
+        except Exception:
+            nse_fo_bytes = None
+        try:
+            bse_fo_bytes = http_get(bse_fo_url, timeout=20)
+        except Exception:
+            bse_fo_bytes = None
+
+        if ind_bytes and nse_fo_bytes and bse_fo_bytes:
+            return d, ind_bytes, nse_fo_bytes, bse_fo_bytes
+        if nse_fo_bytes or bse_fo_bytes or ind_bytes:
+            return d, ind_bytes, nse_fo_bytes, bse_fo_bytes
+
+    # Fallback: use Yahoo Finance latest completed Indian trading date
+    yf_nifty = fetch_yahoo_ohlc("%5ENSEI", strict_before=as_of)
+    if yf_nifty and yf_nifty.get("date"):
+        return dt.date.fromisoformat(yf_nifty["date"]), None, None, None
+    raise RuntimeError(f"Could not locate published NSE/BSE EOD data before {as_of}.")
+
+
+def parse_nse_indices(ind_bytes: bytes | None, eod_date: dt.date, as_of: dt.date) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if ind_bytes:
+        text = ind_bytes.decode("utf-8-sig", errors="replace")
+        targets = {"Nifty 50": "NIFTY", "Nifty Bank": "BANKNIFTY", "India VIX": "INDIA_VIX"}
+        for row in csv.DictReader(io.StringIO(text)):
+            name = (row.get("Index Name") or "").strip()
+            if name in targets:
+                key = targets[name]
+                out[key] = {
+                    "name": name,
+                    "date": (row.get("Index Date") or "").strip(),
+                    "open": round(to_float(row.get("Open Index Value")), 2),
+                    "high": round(to_float(row.get("High Index Value")), 2),
+                    "low": round(to_float(row.get("Low Index Value")), 2),
+                    "close": round(to_float(row.get("Closing Index Value")), 2),
+                    "points_change": round(to_float(row.get("Points Change")), 2),
+                    "pct_change": round(to_float(row.get("Change(%)")), 2),
+                }
+
+    # Yahoo fallback if any NSE index was missing
+    fallbacks = [
+        ("NIFTY", "Nifty 50", "%5ENSEI"),
+        ("BANKNIFTY", "Nifty Bank", "%5ENSEBANK"),
+        ("INDIA_VIX", "India VIX", "%5EINDIAVIX"),
+    ]
+    for key, label, yf_sym in fallbacks:
+        if key not in out:
+            yf = fetch_yahoo_ohlc(yf_sym, target_date=eod_date, strict_before=as_of) or {}
+            if yf.get("close"):
+                yf["name"] = label
+                out[key] = yf
+    return out
+
+
+def analyze_option_chain(
+    rows: list[dict[str, str]],
+    symbol: str,
+    as_of: dt.date,
+    spot_close_hint: float | None = None,
+) -> dict[str, Any]:
+    opt_by_expiry: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    fut_rows: list[dict[str, Any]] = []
+    underlying_prices: list[float] = []
+
+    for r in rows:
+        if (r.get("TckrSymb") or "").strip().upper() != symbol:
+            continue
+        inst_tp = (r.get("FinInstrmTp") or "").strip().upper()
+        xpry = (r.get("XpryDt") or "").strip()
+        und = to_float(r.get("UndrlygPric"))
+        if und > 0:
+            underlying_prices.append(und)
+        if inst_tp == "IDF":
+            fut_rows.append({
+                "expiry": xpry,
+                "open": round(to_float(r.get("OpnPric")), 2),
+                "high": round(to_float(r.get("HghPric")), 2),
+                "low": round(to_float(r.get("LwPric")), 2),
+                "close": round(to_float(r.get("ClsPric")), 2),
+                "oi": to_int(r.get("OpnIntrst")),
+                "chng_oi": to_int(r.get("ChngInOpnIntrst")),
+            })
+        elif inst_tp == "IDO":
+            opt_tp = (r.get("OptnTp") or "").strip().upper()
+            if opt_tp not in ("CE", "PE"):
+                continue
+            opt_by_expiry[xpry].append({
+                "strike": to_float(r.get("StrkPric")),
+                "opt_type": opt_tp,
+                "close": to_float(r.get("ClsPric")),
+                "oi": to_int(r.get("OpnIntrst")),
+                "chng_oi": to_int(r.get("ChngInOpnIntrst")),
+                "vol": to_int(r.get("TtlTradgVol")),
+            })
+
+    spot_close = spot_close_hint if (spot_close_hint and spot_close_hint > 0) else (
+        underlying_prices[0] if underlying_prices else 0.0
+    )
+
+    as_of_iso = as_of.isoformat()
+    active_expiries = sorted(e for e in opt_by_expiry.keys() if e >= as_of_iso)
+    if not active_expiries:
+        active_expiries = sorted(opt_by_expiry.keys())
+    if not active_expiries:
+        return {"available": False, "symbol": symbol, "spot_close": round(spot_close, 2)}
+
+    near_expiry = active_expiries[0]
+    next_expiry = active_expiries[1] if len(active_expiries) > 1 else None
+
+    def summarize_expiry(expiry_str: str) -> dict[str, Any]:
+        contracts = opt_by_expiry[expiry_str]
+        strikes_map: dict[float, dict[str, dict[str, Any]]] = defaultdict(dict)
+        total_ce_oi = 0
+        total_pe_oi = 0
+        total_ce_chng = 0
+        total_pe_chng = 0
+
+        for c in contracts:
+            k = c["strike"]
+            strikes_map[k][c["opt_type"]] = c
+            if c["opt_type"] == "CE":
+                total_ce_oi += c["oi"]
+                total_ce_chng += c["chng_oi"]
+            else:
+                total_pe_oi += c["oi"]
+                total_pe_chng += c["chng_oi"]
+
+        pcr = round(total_pe_oi / total_ce_oi, 4) if total_ce_oi > 0 else 0.0
+        sorted_strikes = sorted(strikes_map.keys())
+
+        min_pain = None
+        max_pain_strike = sorted_strikes[0]
+        for cand in sorted_strikes:
+            pain = 0.0
+            for s in sorted_strikes:
+                ce_oi = strikes_map[s].get("CE", {}).get("oi", 0)
+                pe_oi = strikes_map[s].get("PE", {}).get("oi", 0)
+                if cand > s and ce_oi > 0:
+                    pain += (cand - s) * ce_oi
+                elif cand < s and pe_oi > 0:
+                    pain += (s - cand) * pe_oi
+            if min_pain is None or pain < min_pain:
+                min_pain = pain
+                max_pain_strike = cand
+
+        both_strikes = [s for s in sorted_strikes if "CE" in strikes_map[s] and "PE" in strikes_map[s]]
+        atm_strike = min(both_strikes, key=lambda s: abs(s - spot_close))
+        atm_ce = strikes_map[atm_strike]["CE"]["close"]
+        atm_pe = strikes_map[atm_strike]["PE"]["close"]
+        straddle_price = round(atm_ce + atm_pe, 2)
+        lower_be = round(atm_strike - straddle_price, 2)
+        upper_be = round(atm_strike + straddle_price, 2)
+
+        ce_list = [c for c in contracts if c["opt_type"] == "CE"]
+        pe_list = [c for c in contracts if c["opt_type"] == "PE"]
+
+        # Actionable bands: exclude deep-OTM margin-hedge wings (>3.5% away from spot)
+        pe_near = [c for c in pe_list if spot_close * 0.965 <= c["strike"] <= spot_close * 1.005]
+        ce_near = [c for c in ce_list if spot_close * 0.995 <= c["strike"] <= spot_close * 1.035]
+
+        def fmt_top(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "strike": int(x["strike"]) if x["strike"].is_integer() else x["strike"],
+                    "oi": x["oi"],
+                    "chng_oi": x["chng_oi"],
+                    "close": round(x["close"], 2),
+                }
+                for x in items[:5]
+            ]
+
+        return {
+            "expiry": expiry_str,
+            "is_expiry_today": expiry_str == as_of_iso,
+            "total_ce_oi": total_ce_oi,
+            "total_pe_oi": total_pe_oi,
+            "total_ce_chng_oi": total_ce_chng,
+            "total_pe_chng_oi": total_pe_chng,
+            "pcr": pcr,
+            "max_pain": int(max_pain_strike) if max_pain_strike.is_integer() else max_pain_strike,
+            "atm_strike": int(atm_strike) if atm_strike.is_integer() else atm_strike,
+            "atm_ce_close": round(atm_ce, 2),
+            "atm_pe_close": round(atm_pe, 2),
+            "atm_straddle_price": straddle_price,
+            "straddle_lower_be": lower_be,
+            "straddle_upper_be": upper_be,
+            "top_pe_fresh_oi": fmt_top(sorted(pe_list, key=lambda x: x["chng_oi"], reverse=True)),
+            "top_pe_fresh_actionable": fmt_top(sorted(pe_near or pe_list, key=lambda x: x["chng_oi"], reverse=True)),
+            "top_pe_overall_oi": fmt_top(sorted(pe_list, key=lambda x: x["oi"], reverse=True)),
+            "top_ce_fresh_oi": fmt_top(sorted(ce_list, key=lambda x: x["chng_oi"], reverse=True)),
+            "top_ce_fresh_actionable": fmt_top(sorted(ce_near or ce_list, key=lambda x: x["chng_oi"], reverse=True)),
+            "top_ce_overall_oi": fmt_top(sorted(ce_list, key=lambda x: x["oi"], reverse=True)),
+        }
+
+    all_ce_oi = sum(c["oi"] for e in active_expiries for c in opt_by_expiry[e] if c["opt_type"] == "CE")
+    all_pe_oi = sum(c["oi"] for e in active_expiries for c in opt_by_expiry[e] if c["opt_type"] == "PE")
+    overall_pcr = round(all_pe_oi / all_ce_oi, 4) if all_ce_oi > 0 else 0.0
+
+    active_futs = sorted([f for f in fut_rows if f["expiry"] >= as_of_iso], key=lambda x: x["expiry"])
+    near_fut = active_futs[0] if active_futs else (sorted(fut_rows, key=lambda x: x["expiry"])[0] if fut_rows else None)
+    next_fut = active_futs[1] if len(active_futs) > 1 else None
+
+    result: dict[str, Any] = {
+        "available": True,
+        "symbol": symbol,
+        "spot_close": round(spot_close, 2),
+        "near_futures": near_fut,
+        "next_futures": next_fut,
+        "overall_pcr_all_expiries": overall_pcr,
+        "near_expiry": summarize_expiry(near_expiry),
+    }
+    if next_expiry:
+        result["next_expiry"] = summarize_expiry(next_expiry)
+    return result
+
+
+def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> dict[str, Any]:
+    as_of = as_of or dt.datetime.now(IST).date()
+    holiday_status = fetch_holiday_status(as_of)
+    eod_date, ind_bytes, nse_fo_bytes, bse_fo_bytes = find_latest_eod_session(as_of)
+
+    indices = parse_nse_indices(ind_bytes, eod_date, as_of)
+
+    nse_fo_rows: list[dict[str, str]] = []
+    if nse_fo_bytes:
+        with zipfile.ZipFile(io.BytesIO(nse_fo_bytes)) as zf:
+            csv_name = zf.namelist()[0]
+            with zf.open(csv_name) as f:
+                nse_fo_rows = list(csv.DictReader(io.TextIOWrapper(f, "utf-8-sig", errors="replace")))
+
+    bse_fo_rows: list[dict[str, str]] = []
+    if bse_fo_bytes:
+        bse_fo_rows = list(csv.DictReader(io.StringIO(bse_fo_bytes.decode("utf-8-sig", errors="replace"))))
+
+    sensex_ohlc = fetch_yahoo_ohlc("%5EBSESN", target_date=eod_date, strict_before=as_of) or {}
+    brent_crude = fetch_yahoo_ohlc("BZ%3DF")
+    wti_crude = fetch_yahoo_ohlc("CL%3DF")
+    sp500 = fetch_yahoo_ohlc("%5EGSPC")
+    nasdaq = fetch_yahoo_ohlc("%5EIXIC")
+
+    nifty_chain = analyze_option_chain(nse_fo_rows, "NIFTY", as_of, indices.get("NIFTY", {}).get("close"))
+    banknifty_chain = analyze_option_chain(nse_fo_rows, "BANKNIFTY", as_of, indices.get("BANKNIFTY", {}).get("close"))
+    sensex_spot_hint = sensex_ohlc.get("close") if isinstance(sensex_ohlc, dict) else None
+    sensex_chain = analyze_option_chain(bse_fo_rows, "SENSEX", as_of, sensex_spot_hint)
+
+    if not sensex_ohlc.get("close"):
+        sensex_ohlc["close"] = sensex_chain.get("spot_close")
+    sensex_ohlc["name"] = "BSE Sensex"
+    indices["SENSEX"] = sensex_ohlc
+
+    vix_data = indices.get("INDIA_VIX") or {"close": 13.0, "points_change": 0.0, "pct_change": 0.0}
+    vix_close = float(vix_data.get("close") or 13.0)
+    vix_daily_pct = round(vix_close / math.sqrt(252.0), 2)
+    vix_weekly_pct = round(vix_close / math.sqrt(52.0), 2)
+
+    pivots: dict[str, Any] = {}
+    vix_moves: dict[str, Any] = {}
+    for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        idx_data = indices.get(sym) or {}
+        if idx_data.get("high") and idx_data.get("low") and idx_data.get("close"):
+            pivots[sym] = compute_pivots(idx_data["high"], idx_data["low"], idx_data["close"])
+            c = float(idx_data["close"])
+            daily_pts = round(c * (vix_close / 100.0) / math.sqrt(252.0), 2)
+            weekly_pts = round(c * (vix_close / 100.0) / math.sqrt(52.0), 2)
+            vix_moves[sym] = {
+                "daily_1sigma_pts": daily_pts,
+                "daily_range_low": round(c - daily_pts, 2),
+                "daily_range_high": round(c + daily_pts, 2),
+                "weekly_1sigma_pts": weekly_pts,
+            }
+
+    gift_nifty = fetch_gift_nifty()
+    fii_dii = fetch_fii_dii_flows()
+
+    payload = {
+        "generated_at_ist": dt.datetime.now(IST).isoformat(),
+        "as_of_ist": as_of.isoformat(),
+        "as_of_weekday": as_of.strftime("%A"),
+        "prior_eod_date": eod_date.isoformat(),
+        "prior_eod_weekday": eod_date.strftime("%A"),
+        "market_status": holiday_status,
+        "gift_nifty": gift_nifty,
+        "fii_dii_cash": fii_dii,
+        "indices": indices,
+        "india_vix_implied": {
+            "vix_close": vix_close,
+            "vix_points_change": vix_data.get("points_change", 0.0),
+            "vix_pct_change": vix_data.get("pct_change", 0.0),
+            "daily_1sigma_pct": vix_daily_pct,
+            "weekly_1sigma_pct": vix_weekly_pct,
+            "per_index": vix_moves,
+        },
+        "pivots": pivots,
+        "option_chains": {
+            "NIFTY": nifty_chain,
+            "BANKNIFTY": banknifty_chain,
+            "SENSEX": sensex_chain,
+        },
+        "global_cues": {
+            "sp500": sp500,
+            "nasdaq": nasdaq,
+        },
+        "crude_oil": {
+            "brent": brent_crude,
+            "wti": wti_crude,
+        },
+    }
+
+    if save_json:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        out_file = DATA_DIR / f"eod_briefing_{as_of.isoformat()}.json"
+        out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def cmd_fetch_eod(args: argparse.Namespace) -> None:
+    as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.datetime.now(IST).date()
+    payload = fetch_eod_bundle(as_of=as_of, save_json=True)
+    print(json.dumps(payload, indent=2))
+
+
+def find_browser_binary() -> str:
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    for name in ("google-chrome", "chromium", "chromium-browser", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise FileNotFoundError("No Chromium/Edge browser found for headless Tamil PDF rendering.")
+
+
+def cmd_render_tamil_pdf(args: argparse.Namespace) -> None:
+    html_path = Path(args.html).resolve()
+    pdf_path = Path(args.pdf).resolve()
+    if not html_path.exists():
+        raise FileNotFoundError(f"Input HTML not found: {html_path}")
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    browser = find_browser_binary()
+    file_url = html_path.as_uri()
+    cmd = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--no-pdf-header-footer",
+        f"--print-to-pdf={pdf_path}",
+        file_url,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    if res.returncode != 0 or not pdf_path.exists() or pdf_path.stat().st_size < 1000:
+        raise RuntimeError(f"PDF rendering failed (rc={res.returncode}): {res.stderr}")
+    print(json.dumps({"status": "ok", "pdf_path": str(pdf_path), "size_bytes": pdf_path.stat().st_size}))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Weekday Indian Market Morning Briefing Data & PDF Engine")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_fetch = sub.add_parser("fetch-eod", help="Fetch latest prior-session NSE/BSE EOD data and option chains.")
+    p_fetch.add_argument("--as-of", help="Target briefing date YYYY-MM-DD (defaults to today IST).")
+    p_fetch.set_defaults(func=cmd_fetch_eod)
+
+    p_pdf = sub.add_parser("render-tamil-pdf", help="Render standalone Tamil HTML report to A4 PDF.")
+    p_pdf.add_argument("--html", required=True, help="Absolute path to UTF-8 Tamil HTML file.")
+    p_pdf.add_argument("--pdf", required=True, help="Absolute path to output PDF file.")
+    p_pdf.set_defaults(func=cmd_render_tamil_pdf)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+data/
+output/
+pdf/
+*.pdf
+*.bot-receipt
+.DS_Store
+Thumbs.db

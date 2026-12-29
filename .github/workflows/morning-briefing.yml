@@ -1,0 +1,91 @@
+name: Weekday Indian Market Morning Briefing (8:30 AM IST)
+
+on:
+  schedule:
+    # 03:00 UTC = 08:30 IST, Monday to Friday
+    - cron: '0 3 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Generate & validate briefing without Telegram/webhook delivery
+        type: boolean
+        default: false
+      send_tamil_pdf:
+        description: Also attach standalone Tamil A4 PDF to Telegram
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: morning-briefing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  briefing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Generate market briefing & publication payload
+        id: generate
+        run: python3 generate_briefing.py --out-dir output
+
+      - name: Validate briefing structure & webhook contract
+        id: validate
+        run: python3 validate_briefing.py --report output/report.md --payload output/publication_payload.json
+
+      - name: Render standalone Tamil A4 PDF
+        id: pdf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-core poppler-utils
+          python3 market_briefing_tool.py render-tamil-pdf --html output/tamil_briefing.html --pdf output/tamil_briefing.pdf
+          pdffonts output/tamil_briefing.pdf | grep -i Tamil
+
+      - name: Publish briefing to GitHub Step Summary
+        run: cat output/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload briefing, webhook payload & Tamil PDF artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: market-briefing-${{ github.run_id }}
+          path: |
+            output/report.md
+            output/publication_payload.json
+            output/tamil_briefing.pdf
+          if-no-files-found: error
+
+      - name: Authenticate Telegram bot & verify destination chat
+        if: ${{ !inputs.preview }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_ID: ${{ secrets.TELEGRAM_BOT_ID }}
+        run: python3 telegram_delivery.py --auth-only
+
+      - name: Deliver segregated English & Tamil briefing to Telegram
+        if: ${{ !inputs.preview }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_ID: ${{ secrets.TELEGRAM_BOT_ID }}
+          SEND_TAMIL_PDF: ${{ inputs.send_tamil_pdf }}
+        run: |
+          if [[ "$SEND_TAMIL_PDF" == "true" ]]; then
+            python3 telegram_delivery.py --report output/report.md --pdf output/tamil_briefing.pdf
+          else
+            python3 telegram_delivery.py --report output/report.md
+          fi
+
+      - name: Publish verified briefing to webhook
+        if: ${{ !cancelled() && !inputs.preview && steps.validate.outcome == 'success' }}
+        env:
+          PUBLICATION_WEBHOOK_URL: ${{ secrets.PUBLICATION_WEBHOOK_URL }}
+          PUBLICATION_WEBHOOK_TOKEN: ${{ secrets.PUBLICATION_WEBHOOK_TOKEN }}
+        run: python3 publish_webhook.py --payload output/publication_payload.json
