@@ -40,25 +40,29 @@ jobs:
         id: validate
         run: python3 validate_briefing.py --report output/report.md --payload output/publication_payload.json
 
-      - name: Render standalone Tamil A4 PDF
+      - name: Render Tamil & Bilingual A4 PDFs
         id: pdf
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-noto-core poppler-utils
           python3 market_briefing_tool.py render-tamil-pdf --html output/tamil_briefing.html --pdf output/tamil_briefing.pdf
+          python3 market_briefing_tool.py render-tamil-pdf --html output/bilingual_briefing.html --pdf output/bilingual_briefing.pdf
           pdffonts output/tamil_briefing.pdf | grep -i Tamil
+          pdffonts output/bilingual_briefing.pdf | grep -i Tamil
 
       - name: Publish briefing to GitHub Step Summary
         run: cat output/report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload briefing, webhook payload & Tamil PDF artifacts
+      - name: Upload briefing, webhook payload & PDFs (auto-deleted after 30 days)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: market-briefing-${{ github.run_id }}
+          retention-days: 30
           path: |
             output/report.md
             output/publication_payload.json
             output/tamil_briefing.pdf
+            output/bilingual_briefing.pdf
           if-no-files-found: error
 
       - name: Authenticate Telegram bot & verify destination chat

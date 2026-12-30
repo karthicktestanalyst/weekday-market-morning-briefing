@@ -15,9 +15,12 @@ import http.server
 import json
 import os
 import re
+import tempfile
 import threading
+import time
 from pathlib import Path
 
+from market_briefing_tool import purge_old_reports
 import publish_webhook
 
 TAMIL_RANGE = re.compile(r"[\u0B80-\u0BFF]")
@@ -135,6 +138,23 @@ def run_loopback_webhook_contract_test(payload_path: Path) -> dict:
     }
 
 
+def run_retention_cleanup_test() -> dict:
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        stale_pdf = tdir / "briefing_2025-01-15_old.pdf"
+        fresh_pdf = tdir / "briefing_fresh.pdf"
+        stale_pdf.write_bytes(b"%PDF-1.4\n%stale\n")
+        fresh_pdf.write_bytes(b"%PDF-1.4\n%fresh\n")
+        old_ts = time.time() - (45 * 86400)
+        os.utime(stale_pdf, (old_ts, old_ts))
+        res = purge_old_reports(retention_days=30, target_dirs=[tdir])
+        if stale_pdf.exists():
+            raise AssertionError("Stale >30-day PDF was not deleted by purge_old_reports.")
+        if not fresh_pdf.exists():
+            raise AssertionError("Fresh <30-day PDF was unexpectedly deleted.")
+        return {"deleted_stale": res["deleted_count"] == 1, "kept_fresh": res["kept_count"] == 1}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Validate generated briefing and webhook contract.")
     parser.add_argument("--report", default="output/report.md")
@@ -147,11 +167,13 @@ def main() -> None:
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
     digest = publish_webhook.validate_payload(payload)
     hook_result = run_loopback_webhook_contract_test(payload_path)
+    retention_result = run_retention_cleanup_test()
     print(json.dumps({
         "status": "ok",
         "report_validated": str(report_path),
         "payload_sha256": digest,
         "webhook_contract_test": hook_result,
+        "retention_30d_test": retention_result,
     }, indent=2))
 
 

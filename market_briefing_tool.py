@@ -831,7 +831,60 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         out_file = DATA_DIR / f"eod_briefing_{as_of.isoformat()}.json"
         out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        purge_old_reports(retention_days=30)
     return payload
+
+
+def purge_old_reports(retention_days: int = 30, target_dirs: list[Path] | None = None) -> dict[str, Any]:
+    """Automatically delete generated PDFs, HTML, Markdown, and JSON snapshots older than `retention_days`."""
+    if retention_days < 1:
+        raise ValueError("retention_days must be >= 1")
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    cutoff_ts = (now_utc - dt.timedelta(days=retention_days)).timestamp()
+    cutoff_date = (dt.datetime.now(IST).date() - dt.timedelta(days=retention_days))
+    dirs = target_dirs or [DATA_DIR, BASE_DIR / "output", BASE_DIR / "pdf"]
+    allowed_exts = {".pdf", ".html", ".md", ".json", ".bot-receipt"}
+    date_pat = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+
+    deleted: list[str] = []
+    kept = 0
+    for d in dirs:
+        if not d.exists() or not d.is_dir():
+            continue
+        for p in d.iterdir():
+            if not p.is_file():
+                continue
+            if p.suffix.lower() not in allowed_exts and not p.name.endswith(".bot-receipt"):
+                continue
+            is_expired = p.stat().st_mtime < cutoff_ts
+            m = date_pat.search(p.name)
+            if m:
+                try:
+                    file_date = dt.date.fromisoformat(m.group(1))
+                    if file_date < cutoff_date:
+                        is_expired = True
+                except ValueError:
+                    pass
+            if is_expired:
+                try:
+                    p.unlink()
+                    deleted.append(str(p))
+                except OSError:
+                    pass
+            else:
+                kept += 1
+    return {
+        "retention_days": retention_days,
+        "cutoff_date": cutoff_date.isoformat(),
+        "deleted_count": len(deleted),
+        "deleted_files": deleted,
+        "kept_count": kept,
+    }
+
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    res = purge_old_reports(retention_days=args.days)
+    print(json.dumps(res, indent=2))
 
 
 def cmd_fetch_eod(args: argparse.Namespace) -> None:
@@ -894,6 +947,10 @@ def main() -> None:
     p_pdf.add_argument("--html", required=True, help="Absolute path to UTF-8 Tamil HTML file.")
     p_pdf.add_argument("--pdf", required=True, help="Absolute path to output PDF file.")
     p_pdf.set_defaults(func=cmd_render_tamil_pdf)
+
+    p_clean = sub.add_parser("cleanup", help="Auto-delete generated PDFs and report snapshots older than N days (default 30).")
+    p_clean.add_argument("--days", type=int, default=30, help="Retention window in days (default: 30).")
+    p_clean.set_defaults(func=cmd_cleanup)
 
     args = parser.parse_args()
     args.func(args)

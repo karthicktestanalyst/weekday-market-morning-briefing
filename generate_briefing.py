@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from market_briefing_tool import IST, fetch_eod_bundle
+from market_briefing_tool import IST, fetch_eod_bundle, purge_old_reports
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output"
@@ -935,7 +935,84 @@ def build_tamil_html(tamil_md: str, data: dict[str, Any]) -> str:
 """
 
 
-def generate_all(as_of: dt.date | None = None, out_dir: Path = OUTPUT_DIR) -> dict[str, Path]:
+def build_bilingual_html(en_md: str, ta_md: str, data: dict[str, Any]) -> str:
+    en_body = markdown_to_html_fragment(en_md)
+    ta_body = markdown_to_html_fragment(ta_md)
+    title = f"Indian Market Morning Briefing (Bilingual) - {data['as_of_ist']}"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{html.escape(title)}</title>
+<style>
+  @page {{ size: A4; margin: 10mm; }}
+  body {{
+    font-family: "Nirmala UI", "Segoe UI", "Noto Sans Tamil", "Latha", sans-serif;
+    font-size: 8.6pt;
+    line-height: 1.4;
+    color: #1a202c;
+    margin: 0;
+  }}
+  h1 {{
+    font-size: 13pt;
+    color: #0f3d6e;
+    border-bottom: 2px solid #0f3d6e;
+    padding-bottom: 3px;
+    margin: 0 0 6px 0;
+  }}
+  h2 {{
+    font-size: 10pt;
+    color: #164e63;
+    background: #eef6fb;
+    padding: 4px 8px;
+    border-left: 4px solid #0f3d6e;
+    margin: 8px 0 4px 0;
+    page-break-after: avoid;
+  }}
+  p {{ margin: 3px 0; }}
+  ul {{ margin: 3px 0 6px 16px; padding: 0; }}
+  li {{ margin: 2px 0; }}
+  blockquote {{
+    margin: 5px 0;
+    padding: 5px 9px;
+    background: #fff7ed;
+    border-left: 4px solid #c2410c;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin: 4px 0 8px 0;
+    font-size: 8pt;
+    page-break-inside: avoid;
+  }}
+  th, td {{
+    border: 1px solid #cbd5e1;
+    padding: 3px 4px;
+    text-align: center;
+  }}
+  th {{
+    background: #0f3d6e;
+    color: #ffffff;
+    font-weight: 700;
+  }}
+  td:first-child, th:first-child {{ text-align: left; }}
+  tr:nth-child(even) td {{ background: #f8fafc; }}
+  .page-break {{ page-break-before: always; }}
+</style>
+</head>
+<body>
+<section lang="en">
+{en_body}
+</section>
+<section lang="ta" class="page-break">
+{ta_body}
+</section>
+</body>
+</html>
+"""
+
+
+def generate_all(as_of: dt.date | None = None, out_dir: Path = OUTPUT_DIR, retention_days: int = 30) -> dict[str, Any]:
     data = fetch_eod_bundle(as_of=as_of, save_json=True)
     zones = {sym: extract_zones(sym, data) for sym in ("NIFTY", "BANKNIFTY", "SENSEX")}
 
@@ -947,10 +1024,12 @@ def generate_all(as_of: dt.date | None = None, out_dir: Path = OUTPUT_DIR) -> di
     out_dir.mkdir(parents=True, exist_ok=True)
     report_path = out_dir / "report.md"
     tamil_html_path = out_dir / "tamil_briefing.html"
+    bilingual_html_path = out_dir / "bilingual_briefing.html"
     payload_path = out_dir / "publication_payload.json"
 
     report_path.write_text(full_md, encoding="utf-8")
     tamil_html_path.write_text(build_tamil_html(ta_md, data), encoding="utf-8")
+    bilingual_html_path.write_text(build_bilingual_html(en_md, ta_md, data), encoding="utf-8")
 
     pub_payload = {
         "schema_version": "1.0.0",
@@ -976,11 +1055,17 @@ def generate_all(as_of: dt.date | None = None, out_dir: Path = OUTPUT_DIR) -> di
         "sha256_digest": sha256_digest,
     }
     payload_path.write_text(json.dumps(pub_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    cleanup_info = purge_old_reports(
+        retention_days=retention_days,
+        target_dirs=[out_dir, BASE_DIR / "data", BASE_DIR / "pdf"],
+    )
 
     return {
-        "report": report_path,
-        "tamil_html": tamil_html_path,
-        "payload": payload_path,
+        "report": str(report_path),
+        "tamil_html": str(tamil_html_path),
+        "bilingual_html": str(bilingual_html_path),
+        "payload": str(payload_path),
+        "retention_cleanup": cleanup_info,
     }
 
 
@@ -988,10 +1073,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate English + Tamil morning briefing and publication payload.")
     parser.add_argument("--as-of", help="Target date YYYY-MM-DD (defaults to today IST).")
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR), help="Output directory for generated artifacts.")
+    parser.add_argument("--retention-days", type=int, default=30, help="Auto-delete local reports/PDFs older than N days (default: 30).")
     args = parser.parse_args()
     as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.datetime.now(IST).date()
-    paths = generate_all(as_of=as_of, out_dir=Path(args.out_dir))
-    print(json.dumps({k: str(v) for k, v in paths.items()}, indent=2))
+    result = generate_all(as_of=as_of, out_dir=Path(args.out_dir), retention_days=args.retention_days)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
