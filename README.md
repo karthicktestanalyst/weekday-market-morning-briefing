@@ -3,7 +3,7 @@
 Automated weekday (Monday–Friday, NSE/BSE holiday-aware) pre-market briefing pipeline for **Nifty 50**, **Bank Nifty**, and **BSE Sensex**, delivering segregated **English** and **Tamil (தமிழ்)** summaries, standalone Tamil A4 PDFs, validated publication webhook payloads, and authenticated **Telegram** delivery.
 
 ## Schedule
-- **GitHub Actions:** `0 3 * * 1-5` (**03:00 UTC = 8:30 AM IST, Monday–Friday**) via `.github/workflows/morning-briefing.yml`.
+- **GitHub Actions:** `53 2 * * 1-5` (**02:53 UTC = 8:23 AM IST, Monday–Friday** — shifted off `:00` UTC peak queue congestion so Telegram delivery lands by ~8:30 AM IST) via `.github/workflows/morning-briefing.yml`.
 - **Holiday Handling:** Automatically checks official NSE/BSE holiday schedules; on holidays or weekends, publishes a closure notice with carried-forward prior-session levels, pivots, and next-session outlook.
 
 ## Modules
