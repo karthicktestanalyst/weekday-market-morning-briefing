@@ -1,9 +1,15 @@
 name: Weekday Indian Market Morning Briefing (8:30 AM IST)
 
 on:
+  # Instant (<3s) external cloud cron trigger (bypasses GitHub's multi-hour schedule queue)
+  repository_dispatch:
+    types: [morning-briefing]
+  # Multi-slot backup GitHub crons (Mon-Fri); first slot to dequeue delivers once, rest auto-skip via receipt guard
   schedule:
-    # 02:53 UTC = 08:23 IST, Monday to Friday (shifted off :00 UTC peak queue so delivery lands ~08:30 IST)
-    - cron: '53 2 * * 1-5'
+    - cron: '25 2 * * 1-5' # 07:55 IST early queue warm-up
+    - cron: '45 2 * * 1-5' # 08:15 IST primary pre-8:30 slot
+    - cron: '55 2 * * 1-5' # 08:25 IST target slot
+    - cron: '10 3 * * 1-5' # 08:40 IST fallback slot
   workflow_dispatch:
     inputs:
       preview:
@@ -14,9 +20,14 @@ on:
         description: Attach Bilingual (English + Tamil) A4 PDF to Telegram
         type: boolean
         default: true
+      force_deliver:
+        description: Re-deliver even if today's receipt artifact already exists
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: morning-briefing-${{ github.ref }}
@@ -32,15 +43,28 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Evaluate schedule window & daily deduplication guard
+        id: guard
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PREVIEW_IN: ${{ inputs.preview }}
+          FORCE_IN: ${{ inputs.force_deliver }}
+        run: |
+          python3 schedule_guard.py --event "$EVENT_NAME" --preview "${PREVIEW_IN:-false}" --force "${FORCE_IN:-false}"
+
       - name: Generate market briefing & publication payload
+        if: steps.guard.outputs.should_run == 'true'
         id: generate
         run: python3 generate_briefing.py --out-dir output
 
       - name: Validate briefing structure & webhook contract
+        if: steps.guard.outputs.should_run == 'true'
         id: validate
         run: python3 validate_briefing.py --report output/report.md --payload output/publication_payload.json
 
       - name: Render Tamil & Bilingual A4 PDFs
+        if: steps.guard.outputs.should_run == 'true'
         id: pdf
         run: |
           sudo apt-get update -qq
@@ -51,9 +75,11 @@ jobs:
           pdffonts output/bilingual_briefing.pdf | grep -i Tamil
 
       - name: Publish briefing to GitHub Step Summary
+        if: steps.guard.outputs.should_run == 'true'
         run: cat output/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload briefing, webhook payload & PDFs (auto-deleted after 30 days)
+        if: steps.guard.outputs.should_run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: market-briefing-${{ github.run_id }}
@@ -66,7 +92,7 @@ jobs:
           if-no-files-found: error
 
       - name: Authenticate Telegram bot & verify destination chat
-        if: ${{ !inputs.preview }}
+        if: ${{ steps.guard.outputs.should_run == 'true' && !inputs.preview }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -74,7 +100,8 @@ jobs:
         run: python3 telegram_delivery.py --auth-only
 
       - name: Deliver segregated English & Tamil briefing + Bilingual PDF to Telegram
-        if: ${{ !inputs.preview }}
+        if: ${{ steps.guard.outputs.should_run == 'true' && !inputs.preview }}
+        id: deliver
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -82,14 +109,24 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SEND_PDF: ${{ inputs.send_pdf }}
         run: |
-          if [[ "$EVENT_NAME" == "schedule" || "$SEND_PDF" != "false" ]]; then
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$SEND_PDF" != "false" ]]; then
             python3 telegram_delivery.py --report output/report.md --pdf output/bilingual_briefing.pdf
           else
             python3 telegram_delivery.py --report output/report.md
           fi
+          python3 schedule_guard.py --event "$EVENT_NAME" --write-receipt output/delivered_receipt.json
+
+      - name: Record daily delivery receipt (prevents duplicate sends across backup crons)
+        if: ${{ steps.deliver.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: briefing-delivered-${{ steps.guard.outputs.today_ist }}
+          retention-days: 30
+          path: output/delivered_receipt.json
+          if-no-files-found: error
 
       - name: Publish verified briefing to webhook
-        if: ${{ !cancelled() && !inputs.preview && steps.validate.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.guard.outputs.should_run == 'true' && !inputs.preview && steps.validate.outcome == 'success' }}
         env:
           PUBLICATION_WEBHOOK_URL: ${{ secrets.PUBLICATION_WEBHOOK_URL }}
           PUBLICATION_WEBHOOK_TOKEN: ${{ secrets.PUBLICATION_WEBHOOK_TOKEN }}
