@@ -2,8 +2,8 @@ name: Weekday Indian Market Morning Briefing (8:30 AM IST)
 
 on:
   schedule:
-    # 03:00 UTC = 08:30 IST, Monday to Friday
-    - cron: '0 3 * * 1-5'
+    # 02:53 UTC = 08:23 IST, Monday to Friday (shifted off :00 UTC peak queue so delivery lands ~08:30 IST)
+    - cron: '53 2 * * 1-5'
   workflow_dispatch:
     inputs:
       preview:
