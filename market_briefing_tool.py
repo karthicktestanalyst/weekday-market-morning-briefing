@@ -16,7 +16,8 @@ import os
 import re
 import shutil
 import subprocess
-import urllib.request
+from urllib.request import Request, urlopen
+from xml.etree import ElementTree as ET
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -41,8 +42,8 @@ def http_get(url: str, timeout: int = 25, extra_headers: dict[str, str] | None =
     hdrs = dict(HEADERS)
     if extra_headers:
         hdrs.update(extra_headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    req = Request(url, headers=hdrs)
+    with urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -134,14 +135,17 @@ def fetch_holiday_status(as_of: dt.date) -> dict[str, Any]:
     }
 
 
-def fetch_gift_nifty() -> dict[str, Any]:
+def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
+    now_ist = dt.datetime.now(IST)
+    target_date = as_of or now_ist.date()
+    is_pre_market = now_ist.date() == target_date and now_ist.time() < dt.time(9, 15)
     try:
         html = http_get(MONEYCONTROL_GIFT_URL, timeout=15).decode("utf-8", errors="ignore")
         m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
         if not m:
             m = re.search(r"__NEXT_DATA__[^>]*>(.*?)</script>", html, re.S)
         if not m:
-            return {"available": False, "error": "NEXT_DATA_missing"}
+            raise ValueError("NEXT_DATA_missing")
         props = json.loads(m.group(1))["props"]["pageProps"]
         row = props["consumptionData"]["stockData"]
         last = to_float(row.get("lastprice"))
@@ -151,9 +155,17 @@ def fetch_gift_nifty() -> dict[str, Any]:
         low = to_float(row.get("low"))
         lastupd = str(row.get("lastupd") or "").strip()
         if last <= 0 or prev <= 0:
-            return {"available": False, "error": "invalid_quote"}
+            raise ValueError("invalid_quote")
         chg = round(last - prev, 2)
         pct = round((last - prev) / prev * 100.0, 2)
+        # Check if quote timestamp itself is pre-market (< 09:15 IST)
+        quote_pre_market = is_pre_market
+        try:
+            q_dt = dt.datetime.strptime(lastupd, "%d %b, %Y %H:%M").replace(tzinfo=IST)
+            if q_dt.date() == target_date:
+                quote_pre_market = q_dt.time() < dt.time(9, 15)
+        except Exception:
+            pass
         return {
             "available": True,
             "source": "Moneycontrol GIFT Nifty",
@@ -165,9 +177,228 @@ def fetch_gift_nifty() -> dict[str, Any]:
             "points_change": chg,
             "pct_change": pct,
             "timestamp_ist": lastupd,
+            "is_pre_market": quote_pre_market,
+            "session_phase": "pre_market" if quote_pre_market else "post_open_or_intraday",
+        }
+    except Exception as mc_exc:
+        # Secondary fallback: NSE marketStatus API (giftNifty block)
+        try:
+            ms_raw = json.loads(
+                http_get(
+                    "https://www.nseindia.com/api/marketStatus",
+                    timeout=12,
+                    extra_headers={"Referer": "https://www.nseindia.com/"},
+                ).decode("utf-8")
+            )
+            gn = ms_raw.get("giftnifty") or {}
+            last = to_float(gn.get("LASTPRICE"))
+            chg = to_float(gn.get("DAYCHANGE"))
+            pct = to_float(gn.get("PERCHANGE"))
+            if last > 0:
+                return {
+                    "available": True,
+                    "source": "NSE marketStatus GIFT Nifty (fallback)",
+                    "last": round(last, 2),
+                    "prev_close": round(last - chg, 2),
+                    "open": None,
+                    "high": None,
+                    "low": None,
+                    "points_change": round(chg, 2),
+                    "pct_change": round(pct, 2),
+                    "timestamp_ist": str(gn.get("TIMESTMP") or "").strip(),
+                    "is_pre_market": is_pre_market,
+                    "session_phase": "pre_market" if is_pre_market else "post_open_or_intraday",
+                }
+        except Exception:
+            pass
+        return {"available": False, "error": str(mc_exc), "is_pre_market": is_pre_market}
+
+
+def fetch_participant_oi(eod_date: dt.date) -> dict[str, Any]:
+    """Fetch official NSE Participant-wise OI CSV for FII/DII/Client/Pro Index Futures net contracts."""
+    url = f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{eod_date.strftime('%d%m%Y')}.csv"
+    try:
+        raw = http_get(url, timeout=15).decode("utf-8-sig", errors="replace")
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        if len(lines) < 3:
+            return {"available": False, "error": "short_csv"}
+        rows = list(csv.DictReader(io.StringIO("\n".join(lines[1:]))))
+        participants: dict[str, dict[str, int]] = {}
+        for r in rows:
+            ct = (r.get("Client Type") or "").strip()
+            if ct not in ("FII", "DII", "Client", "Pro"):
+                continue
+            fl = to_int(r.get("Future Index Long"))
+            fs = to_int(r.get("Future Index Short"))
+            cl = to_int(r.get("Option Index Call Long"))
+            cs = to_int(r.get("Option Index Call Short"))
+            pl = to_int(r.get("Option Index Put Long"))
+            ps = to_int(r.get("Option Index Put Short"))
+            participants[ct] = {
+                "fut_idx_long": fl,
+                "fut_idx_short": fs,
+                "fut_idx_net": fl - fs,
+                "opt_idx_call_net": cl - cs,
+                "opt_idx_put_net": pl - ps,
+            }
+        if not participants:
+            return {"available": False, "error": "no_participants"}
+        return {
+            "available": True,
+            "date": eod_date.isoformat(),
+            "source": "NSE Participant-wise OI CSV",
+            "participants": participants,
         }
     except Exception as exc:
         return {"available": False, "error": str(exc)}
+
+
+def fetch_market_headlines(max_per_bucket: int = 3) -> dict[str, list[dict[str, str]]]:
+    """Fetch categorized recent geopolitical, US/Fed, trade, and Indian market headlines via key-free RSS."""
+    buckets: dict[str, list[tuple[str, str]]] = {
+        "us_fed": [
+            ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+            ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+        ],
+        "geopolitics": [
+            ("BBC Middle East", "https://feeds.bbci.co.uk/news/world/middle_east/rss.xml"),
+            ("BBC Europe", "https://feeds.bbci.co.uk/news/world/europe/rss.xml"),
+            ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ],
+        "india_markets": [
+            ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+        ],
+    }
+    patterns = {
+        "us_fed": re.compile(r"(fed|fomc|treasury|yield|bond|auction|rate|inflation|pce|cpi|dollar|tariff|trade|trump|us\b|chip)", re.I),
+        "geopolitics": re.compile(r"(iran|hormuz|israel|gaza|oil|tanker|russia|ukraine|putin|war|missile|cuba|strike|sanction|china|taiwan)", re.I),
+        "india_markets": re.compile(r"(nifty|sensex|bank|fii|dii|rbi|iip|gdp|rupee|sebi|ipo|result|profit|stake|deal|order|it\b|pharma|realty|auto)", re.I),
+    }
+    out: dict[str, list[dict[str, str]]] = {k: [] for k in buckets}
+    seen: set[str] = set()
+    for bucket, feed_list in buckets.items():
+        pat = patterns[bucket]
+        for src, url in feed_list:
+            if len(out[bucket]) >= max_per_bucket:
+                break
+            try:
+                xml_bytes = http_get(url, timeout=12)
+                root = ET.fromstring(xml_bytes)
+                for item in root.findall("./channel/item"):
+                    title = (item.findtext("title") or "").strip()
+                    link = (item.findtext("link") or "").strip()
+                    if not title or title.lower() in seen:
+                        continue
+                    if not pat.search(title):
+                        continue
+                    seen.add(title.lower())
+                    out[bucket].append({"source": src, "title": title, "link": link})
+                    if len(out[bucket]) >= max_per_bucket:
+                        break
+            except Exception:
+                continue
+    return out
+
+
+def fetch_sebi_disclosures(max_items: int = 5) -> dict[str, Any]:
+    """Fetch recent official NSE corporate announcements matching SEBI PIT/SAST, results, deals & trading window."""
+    url = "https://www.nseindia.com/api/corporate-announcements?index=equities"
+    rules = [
+        ("trading window", "Trading Window Notice", "வர்த்தகச் சாளர அறிவிப்பு"),
+        ("takeovers regulations|substantial acquisition", "SAST Disclosure", "SAST பங்கு வாங்குதல் அறிவிப்பு"),
+        ("insider trading", "PIT Insider Disclosure", "PIT உள்நபர் வர்த்தக அறிவிப்பு"),
+        ("financial results", "Financial Results", "காலாண்டு நிதி முடிவு"),
+        ("acquisition|order win|award of order|fund rais", "Deal / Order / Fundraise", "ஒப்பந்தம் / நிதி திரட்டல் அறிவிப்பு"),
+    ]
+    try:
+        rows = json.loads(
+            http_get(url, timeout=12, extra_headers={"Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements"}).decode("utf-8")
+        )
+        items: list[dict[str, str]] = []
+        for row in rows:
+            text = f"{row.get('desc') or ''} {row.get('attchmntText') or ''}".lower()
+            for pat, cat_en, cat_ta in rules:
+                if re.search(pat, text):
+                    items.append({
+                        "symbol": str(row.get("symbol") or "").strip(),
+                        "timestamp": str(row.get("an_dt") or "").strip(),
+                        "category_en": cat_en,
+                        "category_ta": cat_ta,
+                        "desc": str(row.get("desc") or "").strip()[:120],
+                    })
+                    break
+            if len(items) >= max_items:
+                break
+        return {"available": True, "source": "NSE Corporate Announcements", "items": items}
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "items": []}
+
+
+def fetch_bulk_block_deals(max_items: int = 4) -> dict[str, Any]:
+    """Fetch latest official NSE Bulk & Block Deals summarized by value (Rs Cr)."""
+    url = "https://www.nseindia.com/api/snapshot-capital-market-largedeal"
+    try:
+        raw = json.loads(
+            http_get(url, timeout=12, extra_headers={"Referer": "https://www.nseindia.com/market-data/large-deals"}).decode("utf-8")
+        )
+        as_on = str(raw.get("as_on_date") or "").strip()
+        deals: list[dict[str, Any]] = []
+        for deal_type, key in (("Bulk", "BULK_DEALS_DATA"), ("Block", "BLOCK_DEALS_DATA")):
+            bucket = []
+            for row in raw.get(key) or []:
+                qty = to_float(row.get("qty"))
+                watp = to_float(row.get("watp"))
+                val_cr = round((qty * watp) / 1e7, 2)
+                if val_cr <= 0:
+                    continue
+                bucket.append({
+                    "type": deal_type,
+                    "symbol": str(row.get("symbol") or "").strip(),
+                    "side": str(row.get("buySell") or "").strip(),
+                    "date": str(row.get("date") or as_on).strip(),
+                    "value_cr": val_cr,
+                    "client": str(row.get("clientName") or "").strip()[:45],
+                })
+            bucket.sort(key=lambda x: x["value_cr"], reverse=True)
+            deals.extend(bucket[: max_items // 2])
+        return {"available": True, "as_on_date": as_on, "source": "NSE Large Deals", "items": deals}
+    except Exception as exc:
+        return {"available": False, "error": str(exc), "items": []}
+
+
+def estimate_opening_bands(
+    indices: dict[str, dict[str, Any]],
+    gift_nifty: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Estimate implied opening level & range for Nifty 50, Bank Nifty, and BSE Sensex."""
+    out: dict[str, dict[str, Any]] = {}
+    if not gift_nifty.get("available"):
+        return out
+    n_close = float((indices.get("NIFTY") or {}).get("close") or 0.0)
+    if n_close <= 0:
+        return out
+    ref_price = float(gift_nifty["last"]) if gift_nifty.get("is_pre_market") else float(gift_nifty.get("open") or gift_nifty["last"])
+    implied_gap_pts = ref_price - n_close
+    implied_gap_pct = (implied_gap_pts / n_close) * 100.0
+    label = "Pre-market GIFT Nifty" if gift_nifty.get("is_pre_market") else "GIFT Nifty session open reference"
+
+    for sym, half_band in (("NIFTY", 25.0), ("BANKNIFTY", 100.0), ("SENSEX", 100.0)):
+        c = float((indices.get(sym) or {}).get("close") or 0.0)
+        if c <= 0:
+            continue
+        est_pts = round(c * (implied_gap_pct / 100.0), 2)
+        est_lvl = round(c + est_pts, 2)
+        out[sym] = {
+            "reference_used": label,
+            "gift_ref_price": round(ref_price, 2),
+            "prior_close": round(c, 2),
+            "implied_gap_pts": est_pts,
+            "implied_gap_pct": round(implied_gap_pct, 2),
+            "estimated_open": est_lvl,
+            "estimated_open_low": round(est_lvl - half_band, 0),
+            "estimated_open_high": round(est_lvl + half_band, 0),
+        }
+    return out
 
 
 def fetch_fii_dii_flows() -> dict[str, Any]:
@@ -505,6 +736,12 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
     wti_crude = fetch_yahoo_ohlc("CL%3DF")
     sp500 = fetch_yahoo_ohlc("%5EGSPC")
     nasdaq = fetch_yahoo_ohlc("%5EIXIC")
+    dow = fetch_yahoo_ohlc("%5EDJI")
+    us10y = fetch_yahoo_ohlc("%5ETNX")
+    usdinr = fetch_yahoo_ohlc("INR%3DX")
+    gold = fetch_yahoo_ohlc("GC%3DF")
+    hang_seng = fetch_yahoo_ohlc("%5EHSI")
+    ftse = fetch_yahoo_ohlc("%5EFTSE")
 
     nifty_chain = analyze_option_chain(nse_fo_rows, "NIFTY", as_of, indices.get("NIFTY", {}).get("close"))
     banknifty_chain = analyze_option_chain(nse_fo_rows, "BANKNIFTY", as_of, indices.get("BANKNIFTY", {}).get("close"))
@@ -537,8 +774,13 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
                 "weekly_1sigma_pts": weekly_pts,
             }
 
-    gift_nifty = fetch_gift_nifty()
+    gift_nifty = fetch_gift_nifty(as_of=as_of)
+    opening_estimates = estimate_opening_bands(indices, gift_nifty)
     fii_dii = fetch_fii_dii_flows()
+    participant_oi = fetch_participant_oi(eod_date)
+    headlines_by_topic = fetch_market_headlines(max_per_bucket=3)
+    sebi_disclosures = fetch_sebi_disclosures(max_items=5)
+    bulk_block_deals = fetch_bulk_block_deals(max_items=4)
 
     payload = {
         "generated_at_ist": dt.datetime.now(IST).isoformat(),
@@ -548,7 +790,12 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         "prior_eod_weekday": eod_date.strftime("%A"),
         "market_status": holiday_status,
         "gift_nifty": gift_nifty,
+        "opening_estimates": opening_estimates,
         "fii_dii_cash": fii_dii,
+        "participant_oi": participant_oi,
+        "headlines_by_topic": headlines_by_topic,
+        "sebi_disclosures": sebi_disclosures,
+        "bulk_block_deals": bulk_block_deals,
         "indices": indices,
         "india_vix_implied": {
             "vix_close": vix_close,
@@ -567,6 +814,12 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         "global_cues": {
             "sp500": sp500,
             "nasdaq": nasdaq,
+            "dow": dow,
+            "us10y": us10y,
+            "usdinr": usdinr,
+            "gold": gold,
+            "hang_seng": hang_seng,
+            "ftse": ftse,
         },
         "crude_oil": {
             "brent": brent_crude,
@@ -578,7 +831,60 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         out_file = DATA_DIR / f"eod_briefing_{as_of.isoformat()}.json"
         out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        purge_old_reports(retention_days=30)
     return payload
+
+
+def purge_old_reports(retention_days: int = 30, target_dirs: list[Path] | None = None) -> dict[str, Any]:
+    """Automatically delete generated PDFs, HTML, Markdown, and JSON snapshots older than `retention_days`."""
+    if retention_days < 1:
+        raise ValueError("retention_days must be >= 1")
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    cutoff_ts = (now_utc - dt.timedelta(days=retention_days)).timestamp()
+    cutoff_date = (dt.datetime.now(IST).date() - dt.timedelta(days=retention_days))
+    dirs = target_dirs or [DATA_DIR, BASE_DIR / "output", BASE_DIR / "pdf"]
+    allowed_exts = {".pdf", ".html", ".md", ".json", ".bot-receipt"}
+    date_pat = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+
+    deleted: list[str] = []
+    kept = 0
+    for d in dirs:
+        if not d.exists() or not d.is_dir():
+            continue
+        for p in d.iterdir():
+            if not p.is_file():
+                continue
+            if p.suffix.lower() not in allowed_exts and not p.name.endswith(".bot-receipt"):
+                continue
+            is_expired = p.stat().st_mtime < cutoff_ts
+            m = date_pat.search(p.name)
+            if m:
+                try:
+                    file_date = dt.date.fromisoformat(m.group(1))
+                    if file_date < cutoff_date:
+                        is_expired = True
+                except ValueError:
+                    pass
+            if is_expired:
+                try:
+                    p.unlink()
+                    deleted.append(str(p))
+                except OSError:
+                    pass
+            else:
+                kept += 1
+    return {
+        "retention_days": retention_days,
+        "cutoff_date": cutoff_date.isoformat(),
+        "deleted_count": len(deleted),
+        "deleted_files": deleted,
+        "kept_count": kept,
+    }
+
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    res = purge_old_reports(retention_days=args.days)
+    print(json.dumps(res, indent=2))
 
 
 def cmd_fetch_eod(args: argparse.Namespace) -> None:
@@ -641,6 +947,10 @@ def main() -> None:
     p_pdf.add_argument("--html", required=True, help="Absolute path to UTF-8 Tamil HTML file.")
     p_pdf.add_argument("--pdf", required=True, help="Absolute path to output PDF file.")
     p_pdf.set_defaults(func=cmd_render_tamil_pdf)
+
+    p_clean = sub.add_parser("cleanup", help="Auto-delete generated PDFs and report snapshots older than N days (default 30).")
+    p_clean.add_argument("--days", type=int, default=30, help="Retention window in days (default: 30).")
+    p_clean.set_defaults(func=cmd_cleanup)
 
     args = parser.parse_args()
     args.func(args)
