@@ -2,8 +2,9 @@
 
 Automated weekday (Monday–Friday, NSE/BSE holiday-aware) pre-market briefing pipeline for **Nifty 50**, **Bank Nifty**, and **BSE Sensex**, delivering segregated **English** and **Tamil (தமிழ்)** summaries, standalone Tamil A4 PDFs, validated publication webhook payloads, and authenticated **Telegram** delivery.
 
-## Schedule
-- **GitHub Actions:** `53 2 * * 1-5` (**02:53 UTC = 8:23 AM IST, Monday–Friday** — shifted off `:00` UTC peak queue congestion so Telegram delivery lands by ~8:30 AM IST) via `.github/workflows/morning-briefing.yml`.
+## Schedule & Exact-Time Cloud Trigger
+- **Multi-Slot GitHub Actions Crons:** `25 2`, `45 2`, `55 2`, and `10 3 * * 1-5` (**07:55–08:40 IST, Monday–Friday**) with automatic **daily deduplication receipt (`briefing-delivered-YYYY-MM-DD`)** and a **10:00 AM IST stale-schedule guard** (prevents delayed afternoon GitHub `schedule` queues from double-sending or posting stale morning reports).
+- **Zero-Delay Cloud Trigger (`repository_dispatch`):** Any free external cloud cron (e.g., **cron-job.org**, **Cloudflare Workers**, or **Google Cloud Scheduler**) can trigger instant `<3s` execution at **08:28 AM IST Mon–Fri** by `POST`ing `{"event_type":"morning-briefing"}` to `https://api.github.com/repos/karthicktestanalyst/weekday-market-morning-briefing/dispatches` with a fine-grained PAT (`Contents: Read & Write` on this repo only).
 - **Holiday Handling:** Automatically checks official NSE/BSE holiday schedules; on holidays or weekends, publishes a closure notice with carried-forward prior-session levels, pivots, and next-session outlook.
 
 ## Modules

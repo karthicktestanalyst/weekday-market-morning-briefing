@@ -11,6 +11,7 @@ End-to-end validator for the Weekday Indian Market Morning Briefing:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import http.server
 import json
 import os
@@ -20,8 +21,9 @@ import threading
 import time
 from pathlib import Path
 
-from market_briefing_tool import purge_old_reports
+from market_briefing_tool import IST, purge_old_reports
 import publish_webhook
+import schedule_guard
 
 TAMIL_RANGE = re.compile(r"[\u0B80-\u0BFF]")
 
@@ -155,6 +157,27 @@ def run_retention_cleanup_test() -> dict:
         return {"deleted_stale": res["deleted_count"] == 1, "kept_fresh": res["kept_count"] == 1}
 
 
+def run_schedule_guard_test() -> dict:
+    morning = dt.datetime(2026, 12, 30, 8, 30, tzinfo=IST)  # Wednesday 8:30 AM IST
+    late_afternoon = dt.datetime(2026, 12, 30, 15, 55, tzinfo=IST)  # Wednesday 3:55 PM IST
+    saturday = dt.datetime(2027, 1, 2, 8, 30, tzinfo=IST)  # Saturday 8:30 AM IST
+
+    r_ok = schedule_guard.evaluate_guard(morning, "schedule", preview=False, force_deliver=False)
+    r_stale = schedule_guard.evaluate_guard(late_afternoon, "schedule", preview=False, force_deliver=False)
+    r_wknd = schedule_guard.evaluate_guard(saturday, "schedule", preview=False, force_deliver=False)
+    r_manual = schedule_guard.evaluate_guard(late_afternoon, "workflow_dispatch", preview=False, force_deliver=True)
+
+    if not r_ok["should_run"]:
+        raise AssertionError(f"Morning schedule should run, got: {r_ok}")
+    if r_stale["should_run"]:
+        raise AssertionError(f"Delayed afternoon schedule should be blocked, got: {r_stale}")
+    if r_wknd["should_run"]:
+        raise AssertionError(f"Weekend schedule should be skipped, got: {r_wknd}")
+    if not r_manual["should_run"]:
+        raise AssertionError(f"Forced manual workflow_dispatch should run anytime, got: {r_manual}")
+    return {"morning_allowed": True, "stale_afternoon_blocked": True, "weekend_blocked": True, "manual_override": True}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Validate generated briefing and webhook contract.")
     parser.add_argument("--report", default="output/report.md")
@@ -168,12 +191,14 @@ def main() -> None:
     digest = publish_webhook.validate_payload(payload)
     hook_result = run_loopback_webhook_contract_test(payload_path)
     retention_result = run_retention_cleanup_test()
+    guard_result = run_schedule_guard_test()
     print(json.dumps({
         "status": "ok",
         "report_validated": str(report_path),
         "payload_sha256": digest,
         "webhook_contract_test": hook_result,
         "retention_30d_test": retention_result,
+        "schedule_guard_test": guard_result,
     }, indent=2))
 
 
