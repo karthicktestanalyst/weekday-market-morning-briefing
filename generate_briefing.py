@@ -137,13 +137,31 @@ def extract_zones(sym: str, data: dict[str, Any]) -> dict[str, Any]:
     near = chain["near_expiry"]
     pe_fresh_act = (near.get("top_pe_fresh_actionable") or near["top_pe_fresh_oi"])[0]
     pe_fresh_raw = near["top_pe_fresh_oi"][0]
-    pe_total = near["top_pe_overall_oi"][0]
-    pe_total_2 = near["top_pe_overall_oi"][1] if len(near["top_pe_overall_oi"]) > 1 else None
+
+    pe_tot_candidates = near.get("top_pe_overall_actionable") or near["top_pe_overall_oi"]
+    deeper_pe = [x for x in pe_tot_candidates if x["strike"] < pe_fresh_act["strike"]]
+    pe_total = deeper_pe[0] if deeper_pe else pe_tot_candidates[0]
+    pe_total_raw = near["top_pe_overall_oi"][0]
+    pe_total_2 = next((x for x in pe_tot_candidates if x["strike"] != pe_total["strike"]), None)
 
     ce_fresh_act = (near.get("top_ce_fresh_actionable") or near["top_ce_fresh_oi"])[0]
     ce_fresh_raw = near["top_ce_fresh_oi"][0]
-    ce_total = near["top_ce_overall_oi"][0]
-    ce_total_2 = near["top_ce_overall_oi"][1] if len(near["top_ce_overall_oi"]) > 1 else None
+
+    ce_tot_candidates = near.get("top_ce_overall_actionable") or near["top_ce_overall_oi"]
+    higher_ce = [x for x in ce_tot_candidates if x["strike"] > ce_fresh_act["strike"]]
+    ce_total = higher_ce[0] if higher_ce else ce_tot_candidates[0]
+    ce_total_raw = near["top_ce_overall_oi"][0]
+    ce_total_2 = next((x for x in ce_tot_candidates if x["strike"] != ce_total["strike"]), None)
+
+    dte_days = int(near.get("dte_calendar_days", 0))
+    if dte_days <= 2:
+        lower_be_anchor = min(float(near["straddle_lower_be"]), spot)
+        upper_be_anchor = max(float(near["straddle_upper_be"]), spot)
+        be_mode = "near_expiry_straddle"
+    else:
+        lower_be_anchor = min(float(near.get("daily_lower_be", near["straddle_lower_be"])), spot)
+        upper_be_anchor = max(float(near.get("daily_upper_be", near["straddle_upper_be"])), spot)
+        be_mode = "dte_scaled_1d_straddle"
 
     dii_ctx_en = "recent DII cash support"
     dii_ctx_ta = "சமீபத்திய DII பண ஆதரவு"
@@ -154,10 +172,17 @@ def extract_zones(sym: str, data: dict[str, Any]) -> dict[str, Any]:
         dii_ctx_en = f"prior session ({dt_str}) FII {fmt_signed(fn)} Cr / DII {fmt_signed(dn)} Cr cash flow"
         dii_ctx_ta = f"முந்தைய நாள் ({dt_str}) FII {fmt_signed(fn)} கோடி / DII {fmt_signed(dn)} கோடி பண வரவு"
 
+    sup_lo = round(min(float(pe_fresh_act["strike"]), lower_be_anchor))
+    sup_hi = round(max(float(pe_fresh_act["strike"]), lower_be_anchor))
+    res_lo = round(min(float(ce_fresh_act["strike"]), upper_be_anchor))
+    res_hi = round(max(float(ce_fresh_act["strike"]), upper_be_anchor))
+
     return {
         "available": True,
         "expiry": near["expiry"],
         "is_expiry_today": near["is_expiry_today"],
+        "dte_calendar_days": dte_days,
+        "be_mode": be_mode,
         "pcr": near["pcr"],
         "overall_pcr": chain.get("overall_pcr_all_expiries", near["pcr"]),
         "max_pain": near["max_pain"],
@@ -168,18 +193,22 @@ def extract_zones(sym: str, data: dict[str, Any]) -> dict[str, Any]:
         "straddle_price": near["atm_straddle_price"],
         "straddle_lower_be": near["straddle_lower_be"],
         "straddle_upper_be": near["straddle_upper_be"],
+        "daily_lower_be": round(lower_be_anchor, 2),
+        "daily_upper_be": round(upper_be_anchor, 2),
         "pe_fresh_act": pe_fresh_act,
         "pe_fresh_raw": pe_fresh_raw,
         "pe_total": pe_total,
+        "pe_total_raw": pe_total_raw,
         "pe_total_2": pe_total_2,
         "ce_fresh_act": ce_fresh_act,
         "ce_fresh_raw": ce_fresh_raw,
         "ce_total": ce_total,
+        "ce_total_raw": ce_total_raw,
         "ce_total_2": ce_total_2,
         "dii_ctx_en": dii_ctx_en,
         "dii_ctx_ta": dii_ctx_ta,
-        "seller_support_band": f"{min(pe_fresh_act['strike'], round(near['straddle_lower_be'])):,.0f} – {max(pe_fresh_act['strike'], round(near['straddle_lower_be'])):,.0f}",
-        "resistance_band": f"{min(ce_fresh_act['strike'], round(near['straddle_upper_be'])):,.0f} – {max(ce_fresh_act['strike'], round(near['straddle_upper_be'])):,.0f}",
+        "seller_support_band": f"{sup_lo:,.0f} – {sup_hi:,.0f}",
+        "resistance_band": f"{res_lo:,.0f} – {res_hi:,.0f}",
     }
 
 
@@ -233,18 +262,25 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
     lines.append("### 1. Expected Open & Prior Session Close")
     if gift.get("available"):
         n_close = float(indices["NIFTY"]["close"])
+        n_est = open_est.get("NIFTY") or {}
+        implied_gap = float(n_est.get("implied_gap_pts", round(float(gift["last"]) - n_close, 2)))
+        fut_c = n_est.get("nifty_futures_close")
+        fut_b = n_est.get("nifty_futures_basis", 0.0)
+        basis_note_en = (
+            f"basis-adjusted vs Nifty Fut close {fmt_num(fut_c)} [{fmt_signed(fut_b)} basis]"
+            if fut_c
+            else f"vs Nifty 50 prior spot close {fmt_num(n_close)}"
+        )
         if gift.get("is_pre_market"):
-            ref_val = float(gift["last"])
-            implied_gap = round(ref_val - n_close, 2)
             tone = "positive gap-up" if implied_gap > 25 else ("negative gap-down" if implied_gap < -25 else "flat to mildly positive/muted")
             lines.append(
-                f"- **GIFT Nifty Pre-Market Cue ({gift['source']}):** {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}% vs GIFT prior close {fmt_num(gift['prev_close'])}; updated {gift['timestamp_ist']} IST) — implies a **{tone}** start ({fmt_signed(implied_gap)} pts vs Nifty 50 prior spot close {fmt_num(n_close)})."
+                f"- **GIFT Nifty Pre-Market Cue ({gift['source']}):** {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}% vs GIFT prior close {fmt_num(gift['prev_close'])}; updated {gift['timestamp_ist']} IST) — implies a **{tone}** cash start (**{fmt_signed(implied_gap)} pts**, {basis_note_en}; prior spot close {fmt_num(n_close)})."
             )
         else:
             o_val = gift.get("open")
             o_txt = f"Open {fmt_num(o_val)} / High {fmt_num(gift.get('high'))} / Low {fmt_num(gift.get('low'))} | " if o_val else ""
             lines.append(
-                f"- **GIFT Nifty Cue ({gift['source']}, post-open/intraday timestamp {gift['timestamp_ist']} IST):** {o_txt}Latest {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}%). *(Note: live afternoon ticks reflect intraday action; morning runs before 09:15 IST capture the pre-market opening cue.)*"
+                f"- **GIFT Nifty Cue ({gift['source']}, post-open/intraday timestamp {gift['timestamp_ist']} IST):** {o_txt}Latest {fmt_num(gift['last'])} ({fmt_signed(gift['points_change'])} pts / {fmt_signed(gift['pct_change'])}%). *(Basis-adjusted session-open cue: {fmt_signed(implied_gap)} pts, {basis_note_en}.)*"
             )
         if open_est:
             est_bits = []
@@ -253,7 +289,7 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
                 if e:
                     est_bits.append(f"**{lbl}:** ~{fmt_num(e['estimated_open_low'], 0)} – {fmt_num(e['estimated_open_high'], 0)} ({fmt_signed(e['implied_gap_pts'], 0)} pts / {fmt_signed(e['implied_gap_pct'])}%)")
             if est_bits:
-                lines.append("- **Estimated Opening Bands (GIFT-scaled):** " + " | ".join(est_bits) + ".")
+                lines.append("- **Estimated Cash Opening Bands (Basis-Adjusted):** " + " | ".join(est_bits) + ".")
     else:
         lines.append("- **GIFT Nifty Cue:** Live GIFT Nifty feed unavailable at generation time; track NSE pre-open equilibrium at 9:07 AM IST and near-month futures basis below.")
 
@@ -356,13 +392,24 @@ def build_english_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]
         sec_pe = f"; secondary Put base at {z['pe_total_2']['strike']:,} PE ({fmt_oi_abs_en(z['pe_total_2']['oi'])})" if z.get("pe_total_2") else ""
         sec_ce = f"; secondary Call wall at {z['ce_total_2']['strike']:,} CE ({fmt_oi_abs_en(z['ce_total_2']['oi'])})" if z.get("ce_total_2") else ""
 
+        be_lower_lbl = (
+            f"ATM straddle lower breakeven **{fmt_num(z['straddle_lower_be'])}**"
+            if z.get("dte_calendar_days", 0) <= 2
+            else f"1-day time-scaled straddle floor **{fmt_num(z['daily_lower_be'])}** ({z['expiry']} expiry breakeven {fmt_num(z['straddle_lower_be'])})"
+        )
+        be_upper_lbl = (
+            f"ATM straddle upper breakeven **{fmt_num(z['straddle_upper_be'])}**"
+            if z.get("dte_calendar_days", 0) <= 2
+            else f"1-day time-scaled straddle ceiling **{fmt_num(z['daily_upper_be'])}** ({z['expiry']} expiry breakeven {fmt_num(z['straddle_upper_be'])})"
+        )
+
         lines.extend([
             f"**{lbl} (Expiry: {z['expiry']}) — Explicit Zone Mapping**",
             f"- **Max Pain:** **{z['max_pain']:,}** | PCR **{z['pcr']:.2f}** — {pin_note}",
-            f"- **Seller Support:** **{z['seller_support_band']}** — Highest fresh Put OI addition at **{z['pe_fresh_act']['strike']:,} PE** ({fmt_oi_en(z['pe_fresh_act']['chng_oi'])}, total {fmt_oi_abs_en(z['pe_fresh_act']['oi'])}){wing_pe} aligned with ATM straddle lower breakeven (**{fmt_num(z['straddle_lower_be'])}**).",
-            f"- **DII Strong Support:** **{z['pe_total']['strike']:,}** — Largest overall Put OI base at **{z['pe_total']['strike']:,} PE** ({fmt_oi_abs_en(z['pe_total']['oi'])}){sec_pe}; institutional dip-buying cushion framed by {z['dii_ctx_en']}.",
-            f"- **Resistance:** **{z['resistance_band']}** — ATM straddle upper breakeven (**{fmt_num(z['straddle_upper_be'])}**) and highest fresh Call OI addition at **{z['ce_fresh_act']['strike']:,} CE** ({fmt_oi_en(z['ce_fresh_act']['chng_oi'])}, total {fmt_oi_abs_en(z['ce_fresh_act']['oi'])}){wing_ce}.",
-            f"- **Strong Resistance:** **{z['ce_total']['strike']:,}** — Largest overall Call OI ceiling at **{z['ce_total']['strike']:,} CE** ({fmt_oi_abs_en(z['ce_total']['oi'])}){sec_ce}; breakout hurdle for short-covering.",
+            f"- **Seller Support:** **{z['seller_support_band']}** — Highest fresh OTM Put OI addition at **{z['pe_fresh_act']['strike']:,} PE** ({fmt_oi_en(z['pe_fresh_act']['chng_oi'])}, total {fmt_oi_abs_en(z['pe_fresh_act']['oi'])}){wing_pe} paired with {be_lower_lbl}.",
+            f"- **DII Strong Support:** **{z['pe_total']['strike']:,}** — Actionable Put OI base below spot at **{z['pe_total']['strike']:,} PE** ({fmt_oi_abs_en(z['pe_total']['oi'])}){sec_pe}; institutional dip-buying cushion framed by {z['dii_ctx_en']}.",
+            f"- **Resistance:** **{z['resistance_band']}** — {be_upper_lbl} and highest fresh OTM Call OI addition at **{z['ce_fresh_act']['strike']:,} CE** ({fmt_oi_en(z['ce_fresh_act']['chng_oi'])}, total {fmt_oi_abs_en(z['ce_fresh_act']['oi'])}){wing_ce}.",
+            f"- **Strong Resistance:** **{z['ce_total']['strike']:,}** — Major OTM Call OI ceiling at **{z['ce_total']['strike']:,} CE** ({fmt_oi_abs_en(z['ce_total']['oi'])}){sec_ce}; breakout hurdle for short-covering.",
         ])
 
     # Section 4: Key Triggers
@@ -551,17 +598,25 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
     lines.append("### 1. எதிர்பார்க்கப்படும் தொடக்கம் மற்றும் முந்தைய நாள் முடிவு")
     if gift.get("available"):
         n_close = float(indices["NIFTY"]["close"])
+        n_est = open_est.get("NIFTY") or {}
+        implied_gap = float(n_est.get("implied_gap_pts", round(float(gift["last"]) - n_close, 2)))
+        fut_c = n_est.get("nifty_futures_close")
+        fut_b = n_est.get("nifty_futures_basis", 0.0)
+        basis_ta = (
+            f"நிஃப்டி ஃபியூச்சர் முடிவு {fmt_num(fut_c)} [{fmt_signed(fut_b)} பிரீமியம்] கழித்த உண்மையான ஸ்பாட் இடைவெளி"
+            if fut_c
+            else f"முந்தைய ஸ்பாட் முடிவு {fmt_num(n_close)} உடன் ஒப்பீடு"
+        )
         if gift.get("is_pre_market"):
-            implied_gap = round(float(gift["last"]) - n_close, 2)
             tone = "நேர்மறை உயர்வுடன் (Gap-Up)" if implied_gap > 25 else ("சரிவுடன் (Gap-Down)" if implied_gap < -25 else "சமநிலையான அல்லது லேசான நகர்வுடன்")
             lines.append(
-                f"- **GIFT நிஃப்டி (காலை நேர முன்னோட்டம்):** இது இந்தியச் சந்தை திறப்பதற்கு முன்பே வெளிநாட்டில் வர்த்தகமாகும் நிஃப்டி குறிப்பு. தற்போது **{fmt_num(gift['last'])}** ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%; நேரம் {gift['timestamp_ist']} IST) அளவில் உள்ளதால், முந்தைய நிஃப்டி முடிவான {fmt_num(n_close)}-ஐ விட **{tone}** ({fmt_signed(implied_gap)} புள்ளிகள்) தொடங்க வாய்ப்புள்ளது."
+                f"- **GIFT நிஃப்டி (காலை நேர முன்னோட்டம்):** GIFT நிஃப்டி ஒரு ஃபியூச்சர்ஸ் ஒப்பந்தம் என்பதால், அதன் விலையான **{fmt_num(gift['last'])}** ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%; நேரம் {gift['timestamp_ist']} IST)-இலிருந்து ஃபியூச்சர்ஸ் பிரீமியத்தைக் கழித்துப் பார்த்தால், சந்தை **{tone}** (**{fmt_signed(implied_gap)} புள்ளிகள்**, {basis_ta}) தொடங்க வாய்ப்புள்ளது."
             )
         else:
             o_val = gift.get("open")
             o_txt = f"தொடக்கம் {fmt_num(o_val)} / உச்சம் {fmt_num(gift.get('high'))} / தாழ்வு {fmt_num(gift.get('low'))} | " if o_val else ""
             lines.append(
-                f"- **GIFT நிஃப்டி (நேரடி நிலவரம், நேரம் {gift['timestamp_ist']} IST):** {o_txt}தற்போதைய விலை **{fmt_num(gift['last'])}** ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%). *(குறிப்பு: காலை 8:30 மணிக்கு தானியங்கியாக இயங்கும் அறிக்கையில் சந்தை திறக்கும் முந்தைய விலை நேராகப் பதிவாகும்; மதிய நேரப் பரிசோதனையில் நேரடி விலையே வரும்.)*"
+                f"- **GIFT நிஃப்டி (நேரடி நிலவரம், நேரம் {gift['timestamp_ist']} IST):** {o_txt}தற்போதைய விலை **{fmt_num(gift['last'])}** ({fmt_signed(gift['points_change'])} புள்ளிகள் / {fmt_signed(gift['pct_change'])}%). *(ஃபியூச்சர்ஸ் பிரீமியம் கழித்த தொடக்க மதிப்பீடு: {fmt_signed(implied_gap)} புள்ளிகள், {basis_ta}.)*"
             )
         if open_est:
             est_bits = []
@@ -570,7 +625,7 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
                 if e:
                     est_bits.append(f"**{lbl}:** சுமார் {fmt_num(e['estimated_open_low'], 0)} – {fmt_num(e['estimated_open_high'], 0)} ({fmt_signed(e['implied_gap_pts'], 0)} புள்ளிகள் / {fmt_signed(e['implied_gap_pct'])}%)")
             if est_bits:
-                lines.append("- **மூன்று குறியீடுகளுக்கான தொடக்க வரம்பு (மதிப்பீடு):** " + " | ".join(est_bits) + ".")
+                lines.append("- **மூன்று குறியீடுகளுக்கான தொடக்க வரம்பு (பிரீமியம் சரிசெய்யப்பட்ட மதிப்பீடு):** " + " | ".join(est_bits) + ".")
     else:
         lines.append("- **GIFT நிஃப்டி அறிகுறி:** நேரடி GIFT நிஃப்டி தரவு கிடைக்கவில்லை; காலை 9:07 IST முன்-திறப்பு நிலையையும் கீழே உள்ள ஃபியூச்சர்ஸ் நிலைகளையும் கவனிக்கவும்.")
 
@@ -673,13 +728,24 @@ def build_tamil_markdown(data: dict[str, Any], zones: dict[str, dict[str, Any]])
         sec_pe = f"; அடுத்த புட் தளம் {z['pe_total_2']['strike']:,} PE ({fmt_oi_abs_ta(z['pe_total_2']['oi'])})" if z.get("pe_total_2") else ""
         sec_ce = f"; அடுத்த கால் சுவர் {z['ce_total_2']['strike']:,} CE ({fmt_oi_abs_ta(z['ce_total_2']['oi'])})" if z.get("ce_total_2") else ""
 
+        be_lower_ta = (
+            f"ஸ்ட்ராடில் கீழ் பிரேக்ஈவன் **{fmt_num(z['straddle_lower_be'])}**"
+            if z.get("dte_calendar_days", 0) <= 2
+            else f"இன்றைய 1-நாள் ஸ்ட்ராடில் எல்லை **{fmt_num(z['daily_lower_be'])}** ({z['expiry']} காலாவதி பிரேக்ஈவன் {fmt_num(z['straddle_lower_be'])})"
+        )
+        be_upper_ta = (
+            f"ஸ்ட்ராடில் மேல் பிரேக்ஈவன் **{fmt_num(z['straddle_upper_be'])}**"
+            if z.get("dte_calendar_days", 0) <= 2
+            else f"இன்றைய 1-நாள் ஸ்ட்ராடில் மேல் எல்லை **{fmt_num(z['daily_upper_be'])}** ({z['expiry']} காலாவதி பிரேக்ஈவன் {fmt_num(z['straddle_upper_be'])})"
+        )
+
         lines.extend([
             f"**{lbl} (காலாவதி: {z['expiry']}) — தெளிவான 5-மண்டல நிலைகள் (எளிமையான அர்த்தத்துடன்)**",
             f"- **மேக்ஸ் பெயின் (Max Pain):** **{z['max_pain']:,}** | PCR **{z['pcr']:.2f}** — ஆப்ஷன் விற்பனையாளர்களுக்கு மிகக் குறைந்த நஷ்டம் ஏற்படும் இடம். {pin_note}",
-            f"- **விற்பனையாளர் ஆதரவு (Seller Support):** **{z['seller_support_band']}** — புதியதாக அதிக புட் ஆப்ஷன்கள் விற்கப்பட்ட இடம் (**{z['pe_fresh_act']['strike']:,} PE**, {fmt_oi_ta(z['pe_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['pe_fresh_act']['oi'])}){wing_pe}. இதன் கீழ் (ஸ்ட்ராடில் பிரேக்ஈவன் **{fmt_num(z['straddle_lower_be'])}**) சென்றால் விற்பனையாளர்கள் தப்பிக்க விற்பதால் சரிவு வேகமாகலாம்.",
-            f"- **DII வலுவான ஆதரவு (DII Strong Support):** **{z['pe_total']['strike']:,}** — அதிகபட்ச மொத்த புட் OI தளம் (**{z['pe_total']['strike']:,} PE**, {fmt_oi_abs_ta(z['pe_total']['oi'])}){sec_pe}. விலை இங்கே வந்தால் உள்நாட்டு நிறுவனங்கள் (DII) போன்ற பெரிய முதலீட்டாளர்கள் வாங்கி சந்தையைத் தாங்கும் வாய்ப்பு அதிகம் ({z['dii_ctx_ta']}).",
-            f"- **உடனடி எதிர்ப்பு (Resistance):** **{z['resistance_band']}** — ATM ஸ்ட்ராடில் மேல் வரம்பு (**{fmt_num(z['straddle_upper_be'])}**) மற்றும் புதிய கால் OI சேர்க்கை (**{z['ce_fresh_act']['strike']:,} CE**, {fmt_oi_ta(z['ce_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['ce_fresh_act']['oi'])}){wing_ce}. முதல் தடவை இங்கே செல்லும்போது லாபப் பதிவு (selling) வர வாய்ப்புள்ளது.",
-            f"- **வலுவான எதிர்ப்பு (Strong Resistance):** **{z['ce_total']['strike']:,}** — அதிகபட்ச மொத்த கால் OI சுவர் (**{z['ce_total']['strike']:,} CE**, {fmt_oi_abs_ta(z['ce_total']['oi'])}){sec_ce}. இதைத் தாண்டி நிலைத்தால் மட்டுமே பெரிய அளவிலான ஏற்றம் (breakout / short-covering) எதிர்பார்க்கலாம்.",
+            f"- **விற்பனையாளர் ஆதரவு (Seller Support):** **{z['seller_support_band']}** — ஸ்பாட்டுக்குக் கீழே புதியதாக அதிக புட் ஆப்ஷன்கள் விற்கப்பட்ட இடம் (**{z['pe_fresh_act']['strike']:,} PE**, {fmt_oi_ta(z['pe_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['pe_fresh_act']['oi'])}){wing_pe} மற்றும் {be_lower_ta}. இதன் கீழ் சென்றால் சரிவு வேகமாகலாம்.",
+            f"- **DII வலுவான ஆதரவு (DII Strong Support):** **{z['pe_total']['strike']:,}** — ஸ்பாட்டுக்குக் கீழே உள்ள வலுவான புட் OI தளம் (**{z['pe_total']['strike']:,} PE**, {fmt_oi_abs_ta(z['pe_total']['oi'])}){sec_pe}. விலை இங்கே வந்தால் உள்நாட்டு நிறுவனங்கள் (DII) வாங்கி சந்தையைத் தாங்கும் வாய்ப்பு அதிகம் ({z['dii_ctx_ta']}).",
+            f"- **உடனடி எதிர்ப்பு (Resistance):** **{z['resistance_band']}** — {be_upper_ta} மற்றும் ஸ்பாட்டுக்கு மேலே புதிய கால் OI சேர்க்கை (**{z['ce_fresh_act']['strike']:,} CE**, {fmt_oi_ta(z['ce_fresh_act']['chng_oi'])}, மொத்தம் {fmt_oi_abs_ta(z['ce_fresh_act']['oi'])}){wing_ce}. இங்கே முதலில் லாபப் பதிவு (selling) வரலாம்.",
+            f"- **வலுவான எதிர்ப்பு (Strong Resistance):** **{z['ce_total']['strike']:,}** — ஸ்பாட்டுக்கு மேலே அதிகபட்ச கால் OI சுவர் (**{z['ce_total']['strike']:,} CE**, {fmt_oi_abs_ta(z['ce_total']['oi'])}){sec_ce}. இதைத் தாண்டி நிலைத்தால் மட்டுமே பெரிய ஏற்றம் (breakout / short-covering) வரும்.",
         ])
 
     # Section 4
@@ -1048,6 +1114,7 @@ def generate_all(as_of: dt.date | None = None, out_dir: Path = OUTPUT_DIR, reten
             "crude_oil": data["crude_oil"],
             "fii_dii_cash": data["fii_dii_cash"],
             "gift_nifty": data["gift_nifty"],
+            "opening_estimates": data.get("opening_estimates"),
         },
         "markdown_en": en_md,
         "markdown_ta": ta_md,

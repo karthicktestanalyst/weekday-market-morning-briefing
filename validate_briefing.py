@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import http.server
 import json
+import math
 import os
 import re
 import tempfile
@@ -21,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from market_briefing_tool import IST, purge_old_reports
+from market_briefing_tool import IST, compute_pivots, estimate_opening_bands, purge_old_reports
 import publish_webhook
 import schedule_guard
 
@@ -178,6 +179,85 @@ def run_schedule_guard_test() -> dict:
     return {"morning_allowed": True, "stale_afternoon_blocked": True, "weekend_blocked": True, "manual_override": True}
 
 
+def validate_mathematical_invariants(payload: dict) -> dict:
+    indices = payload["indices"]
+    pivots = payload["pivots"]
+    zones = payload["zones"]
+    vix = payload["triggers"]["india_vix"]
+    vix_close = float(vix["vix_close"])
+
+    # 1. Verify India VIX 1-sigma daily & weekly percentage math
+    exp_daily_pct = round(vix_close / math.sqrt(252.0), 2)
+    exp_weekly_pct = round(vix_close / math.sqrt(52.0), 2)
+    if abs(vix["daily_1sigma_pct"] - exp_daily_pct) > 0.01:
+        raise AssertionError(f"VIX daily_1sigma_pct mismatch: {vix['daily_1sigma_pct']} vs {exp_daily_pct}")
+    if abs(vix["weekly_1sigma_pct"] - exp_weekly_pct) > 0.01:
+        raise AssertionError(f"VIX weekly_1sigma_pct mismatch: {vix['weekly_1sigma_pct']} vs {exp_weekly_pct}")
+
+    for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        idx = indices[sym]
+        h, l, c = float(idx["high"]), float(idx["low"]), float(idx["close"])
+        if not (l <= c <= h and h >= l):
+            raise AssertionError(f"Invalid OHLC ordering for {sym}: H={h}, L={l}, C={c}")
+
+        # 2. Verify classic floor pivots & strict monotonicity
+        exp_piv = compute_pivots(h, l, c)
+        actual_piv = pivots[sym]
+        for k, v in exp_piv.items():
+            if abs(actual_piv[k] - v) > 0.02:
+                raise AssertionError(f"Pivot {sym}.{k} mismatch: {actual_piv[k]} vs {v}")
+        order = [actual_piv[k] for k in ("S3", "S2", "S1", "PP", "R1", "R2", "R3")]
+        if h > l and not all(order[i] < order[i + 1] for i in range(len(order) - 1)):
+            raise AssertionError(f"Pivot levels not strictly increasing for {sym}: {order}")
+
+        # 3. Verify per-index VIX 1-sigma points
+        exp_pts = round(c * (vix_close / 100.0) / math.sqrt(252.0), 2)
+        v_idx = vix["per_index"][sym]
+        if abs(v_idx["daily_1sigma_pts"] - exp_pts) > 0.05:
+            raise AssertionError(f"VIX points mismatch for {sym}: {v_idx['daily_1sigma_pts']} vs {exp_pts}")
+
+        # 4. Verify 5-Zone directional & straddle math invariants
+        z = zones[sym]
+        if z.get("available"):
+            if abs(z["straddle_price"] - round(z["atm_ce"] + z["atm_pe"], 2)) > 0.02:
+                raise AssertionError(f"Straddle sum mismatch for {sym}")
+            if abs(z["straddle_lower_be"] - round(z["atm_strike"] - z["straddle_price"], 2)) > 0.02:
+                raise AssertionError(f"Straddle lower BE mismatch for {sym}")
+            if abs(z["straddle_upper_be"] - round(z["atm_strike"] + z["straddle_price"], 2)) > 0.02:
+                raise AssertionError(f"Straddle upper BE mismatch for {sym}")
+            if z["pe_fresh_act"]["strike"] > c:
+                raise AssertionError(f"{sym} Seller Support Put strike {z['pe_fresh_act']['strike']} is ABOVE spot {c}")
+            if z["pe_total"]["strike"] > c:
+                raise AssertionError(f"{sym} DII Strong Support Put strike {z['pe_total']['strike']} is ABOVE spot {c}")
+            if z["pe_total"]["strike"] > z["pe_fresh_act"]["strike"]:
+                raise AssertionError(f"{sym} DII Strong Support {z['pe_total']['strike']} > Seller Support {z['pe_fresh_act']['strike']}")
+            if z["ce_fresh_act"]["strike"] < c:
+                raise AssertionError(f"{sym} Resistance Call strike {z['ce_fresh_act']['strike']} is BELOW spot {c}")
+            if z["ce_total"]["strike"] < c:
+                raise AssertionError(f"{sym} Strong Resistance Call strike {z['ce_total']['strike']} is BELOW spot {c}")
+            if z["ce_total"]["strike"] < z["ce_fresh_act"]["strike"]:
+                raise AssertionError(f"{sym} Strong Resistance {z['ce_total']['strike']} < Resistance {z['ce_fresh_act']['strike']}")
+
+    # 5. Synthetic regression test for basis-adjusted GIFT Nifty rollover day (Dec 30 scenario)
+    synth_indices = {
+        "NIFTY": {"close": 25274.85},
+        "BANKNIFTY": {"close": 62849.75},
+        "SENSEX": {"close": 82181.98},
+    }
+    synth_gift = {"available": True, "is_pre_market": True, "last": 25464.00, "pct_change": 0.34}
+    synth_fut = {"close": 25404.60}  # +129.75 futures basis over spot
+    est = estimate_opening_bands(synth_indices, synth_gift, nifty_near_futures=synth_fut)
+    if abs(est["NIFTY"]["implied_gap_pts"] - 59.40) > 0.05 or abs(est["NIFTY"]["estimated_open"] - 25334.25) > 0.05:
+        raise AssertionError(f"Basis-adjusted GIFT Nifty regression test failed: {est['NIFTY']}")
+
+    return {
+        "pivots_verified": True,
+        "vix_1sigma_verified": True,
+        "zone_hierarchy_verified": True,
+        "gift_basis_adjustment_verified": True,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Validate generated briefing and webhook contract.")
     parser.add_argument("--report", default="output/report.md")
@@ -189,6 +269,7 @@ def main() -> None:
     validate_report_markdown(report_path)
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
     digest = publish_webhook.validate_payload(payload)
+    math_result = validate_mathematical_invariants(payload)
     hook_result = run_loopback_webhook_contract_test(payload_path)
     retention_result = run_retention_cleanup_test()
     guard_result = run_schedule_guard_test()
@@ -196,6 +277,7 @@ def main() -> None:
         "status": "ok",
         "report_validated": str(report_path),
         "payload_sha256": digest,
+        "math_invariants": math_result,
         "webhook_contract_test": hook_result,
         "retention_30d_test": retention_result,
         "schedule_guard_test": guard_result,

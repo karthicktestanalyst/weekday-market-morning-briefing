@@ -369,8 +369,14 @@ def fetch_bulk_block_deals(max_items: int = 4) -> dict[str, Any]:
 def estimate_opening_bands(
     indices: dict[str, dict[str, Any]],
     gift_nifty: dict[str, Any],
+    nifty_near_futures: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Estimate implied opening level & range for Nifty 50, Bank Nifty, and BSE Sensex."""
+    """
+    Estimate basis-adjusted implied cash opening level & range for Nifty 50, Bank Nifty, and BSE Sensex.
+    GIFT Nifty is a futures contract; comparing GIFT directly against Nifty Spot without subtracting the
+    near-month Nifty Futures cost-of-carry basis (Fut Close - Spot Close) overstates the cash gap on T+1
+    rollover days. Comparing GIFT against Nifty Near-Month Futures Close isolates the true implied cash move.
+    """
     out: dict[str, dict[str, Any]] = {}
     if not gift_nifty.get("available"):
         return out
@@ -378,9 +384,19 @@ def estimate_opening_bands(
     if n_close <= 0:
         return out
     ref_price = float(gift_nifty["last"]) if gift_nifty.get("is_pre_market") else float(gift_nifty.get("open") or gift_nifty["last"])
-    implied_gap_pts = ref_price - n_close
-    implied_gap_pct = (implied_gap_pts / n_close) * 100.0
-    label = "Pre-market GIFT Nifty" if gift_nifty.get("is_pre_market") else "GIFT Nifty session open reference"
+    fut_close = float((nifty_near_futures or {}).get("close") or 0.0)
+    if fut_close > 0:
+        futures_basis = round(fut_close - n_close, 2)
+        implied_nifty_gap_pts = ref_price - fut_close
+        implied_gap_pct = (implied_nifty_gap_pts / n_close) * 100.0
+        basis_method = "basis_adjusted_vs_nifty_futures"
+    else:
+        futures_basis = 0.0
+        implied_gap_pct = float(gift_nifty.get("pct_change") or 0.0)
+        implied_nifty_gap_pts = n_close * (implied_gap_pct / 100.0)
+        basis_method = "gift_pct_change_fallback"
+
+    label = "Pre-market GIFT Nifty (basis-adjusted)" if gift_nifty.get("is_pre_market") else "GIFT Nifty session open (basis-adjusted)"
 
     for sym, half_band in (("NIFTY", 25.0), ("BANKNIFTY", 100.0), ("SENSEX", 100.0)):
         c = float((indices.get(sym) or {}).get("close") or 0.0)
@@ -390,7 +406,10 @@ def estimate_opening_bands(
         est_lvl = round(c + est_pts, 2)
         out[sym] = {
             "reference_used": label,
+            "basis_method": basis_method,
             "gift_ref_price": round(ref_price, 2),
+            "nifty_futures_close": round(fut_close, 2) if fut_close > 0 else None,
+            "nifty_futures_basis": futures_basis,
             "prior_close": round(c, 2),
             "implied_gap_pts": est_pts,
             "implied_gap_pct": round(implied_gap_pct, 2),
@@ -626,12 +645,16 @@ def analyze_option_chain(
 
         pcr = round(total_pe_oi / total_ce_oi, 4) if total_ce_oi > 0 else 0.0
         sorted_strikes = sorted(strikes_map.keys())
+        active_strikes = [
+            s for s in sorted_strikes
+            if (strikes_map[s].get("CE", {}).get("oi", 0) + strikes_map[s].get("PE", {}).get("oi", 0)) > 0
+        ] or sorted_strikes
 
         min_pain = None
-        max_pain_strike = sorted_strikes[0]
-        for cand in sorted_strikes:
+        max_pain_strike = active_strikes[0]
+        for cand in active_strikes:
             pain = 0.0
-            for s in sorted_strikes:
+            for s in active_strikes:
                 ce_oi = strikes_map[s].get("CE", {}).get("oi", 0)
                 pe_oi = strikes_map[s].get("PE", {}).get("oi", 0)
                 if cand > s and ce_oi > 0:
@@ -650,12 +673,45 @@ def analyze_option_chain(
         lower_be = round(atm_strike - straddle_price, 2)
         upper_be = round(atm_strike + straddle_price, 2)
 
+        dte_days = max((dt.date.fromisoformat(expiry_str) - as_of).days, 0)
+        trading_sessions_left = 1 if dte_days <= 1 else max(1, round(dte_days * 5.0 / 7.0))
+        daily_straddle_move = round(straddle_price / math.sqrt(trading_sessions_left), 2)
+        daily_lower_be = round(spot_close - daily_straddle_move, 2)
+        daily_upper_be = round(spot_close + daily_straddle_move, 2)
+
         ce_list = [c for c in contracts if c["opt_type"] == "CE"]
         pe_list = [c for c in contracts if c["opt_type"] == "PE"]
 
-        # Actionable bands: exclude deep-OTM margin-hedge wings (>3.5% away from spot)
-        pe_near = [c for c in pe_list if spot_close * 0.965 <= c["strike"] <= spot_close * 1.005]
-        ce_near = [c for c in ce_list if spot_close * 0.995 <= c["strike"] <= spot_close * 1.035]
+        # Strict directional filters: Support Puts must be <= spot; Resistance Calls must be >= spot.
+        # Exclude ultra-cheap (<1.5% of ATM straddle or <Rs 3) far-OTM margin-hedge wings when liquid strikes exist.
+        pe_below = [c for c in pe_list if c["strike"] <= spot_close]
+        ce_above = [c for c in ce_list if c["strike"] >= spot_close]
+        min_prem = max(3.0, round(straddle_price * 0.015, 2))
+
+        pe_fresh_band = (
+            [c for c in pe_below if c["strike"] >= spot_close * 0.965 and c["close"] >= min_prem]
+            or [c for c in pe_below if c["strike"] >= spot_close * 0.96]
+            or pe_below
+            or pe_list
+        )
+        pe_total_band = (
+            [c for c in pe_below if c["strike"] >= spot_close * 0.955 and c["close"] >= min_prem]
+            or [c for c in pe_below if c["strike"] >= spot_close * 0.95]
+            or pe_below
+            or pe_list
+        )
+        ce_fresh_band = (
+            [c for c in ce_above if c["strike"] <= spot_close * 1.035 and c["close"] >= min_prem]
+            or [c for c in ce_above if c["strike"] <= spot_close * 1.04]
+            or ce_above
+            or ce_list
+        )
+        ce_total_band = (
+            [c for c in ce_above if c["strike"] <= spot_close * 1.045 and c["close"] >= min_prem]
+            or [c for c in ce_above if c["strike"] <= spot_close * 1.05]
+            or ce_above
+            or ce_list
+        )
 
         def fmt_top(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return [
@@ -671,6 +727,8 @@ def analyze_option_chain(
         return {
             "expiry": expiry_str,
             "is_expiry_today": expiry_str == as_of_iso,
+            "dte_calendar_days": dte_days,
+            "trading_sessions_left": trading_sessions_left,
             "total_ce_oi": total_ce_oi,
             "total_pe_oi": total_pe_oi,
             "total_ce_chng_oi": total_ce_chng,
@@ -683,12 +741,17 @@ def analyze_option_chain(
             "atm_straddle_price": straddle_price,
             "straddle_lower_be": lower_be,
             "straddle_upper_be": upper_be,
+            "daily_straddle_move": daily_straddle_move,
+            "daily_lower_be": daily_lower_be,
+            "daily_upper_be": daily_upper_be,
             "top_pe_fresh_oi": fmt_top(sorted(pe_list, key=lambda x: x["chng_oi"], reverse=True)),
-            "top_pe_fresh_actionable": fmt_top(sorted(pe_near or pe_list, key=lambda x: x["chng_oi"], reverse=True)),
+            "top_pe_fresh_actionable": fmt_top(sorted(pe_fresh_band, key=lambda x: x["chng_oi"], reverse=True)),
             "top_pe_overall_oi": fmt_top(sorted(pe_list, key=lambda x: x["oi"], reverse=True)),
+            "top_pe_overall_actionable": fmt_top(sorted(pe_total_band, key=lambda x: x["oi"], reverse=True)),
             "top_ce_fresh_oi": fmt_top(sorted(ce_list, key=lambda x: x["chng_oi"], reverse=True)),
-            "top_ce_fresh_actionable": fmt_top(sorted(ce_near or ce_list, key=lambda x: x["chng_oi"], reverse=True)),
+            "top_ce_fresh_actionable": fmt_top(sorted(ce_fresh_band, key=lambda x: x["chng_oi"], reverse=True)),
             "top_ce_overall_oi": fmt_top(sorted(ce_list, key=lambda x: x["oi"], reverse=True)),
+            "top_ce_overall_actionable": fmt_top(sorted(ce_total_band, key=lambda x: x["oi"], reverse=True)),
         }
 
     all_ce_oi = sum(c["oi"] for e in active_expiries for c in opt_by_expiry[e] if c["opt_type"] == "CE")
@@ -775,7 +838,11 @@ def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> di
             }
 
     gift_nifty = fetch_gift_nifty(as_of=as_of)
-    opening_estimates = estimate_opening_bands(indices, gift_nifty)
+    opening_estimates = estimate_opening_bands(
+        indices,
+        gift_nifty,
+        nifty_near_futures=nifty_chain.get("near_futures") if nifty_chain.get("available") else None,
+    )
     fii_dii = fetch_fii_dii_flows()
     participant_oi = fetch_participant_oi(eod_date)
     headlines_by_topic = fetch_market_headlines(max_per_bucket=3)
