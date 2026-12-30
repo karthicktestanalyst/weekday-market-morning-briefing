@@ -10,10 +10,10 @@ on:
         description: Generate & validate briefing without Telegram/webhook delivery
         type: boolean
         default: false
-      send_tamil_pdf:
-        description: Also attach standalone Tamil A4 PDF to Telegram
+      send_pdf:
+        description: Attach Bilingual (English + Tamil) A4 PDF to Telegram
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -73,16 +73,17 @@ jobs:
           TELEGRAM_BOT_ID: ${{ secrets.TELEGRAM_BOT_ID }}
         run: python3 telegram_delivery.py --auth-only
 
-      - name: Deliver segregated English & Tamil briefing to Telegram
+      - name: Deliver segregated English & Tamil briefing + Bilingual PDF to Telegram
         if: ${{ !inputs.preview }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_BOT_ID: ${{ secrets.TELEGRAM_BOT_ID }}
-          SEND_TAMIL_PDF: ${{ inputs.send_tamil_pdf }}
+          EVENT_NAME: ${{ github.event_name }}
+          SEND_PDF: ${{ inputs.send_pdf }}
         run: |
-          if [[ "$SEND_TAMIL_PDF" == "true" ]]; then
-            python3 telegram_delivery.py --report output/report.md --pdf output/tamil_briefing.pdf
+          if [[ "$EVENT_NAME" == "schedule" || "$SEND_PDF" != "false" ]]; then
+            python3 telegram_delivery.py --report output/report.md --pdf output/bilingual_briefing.pdf
           else
             python3 telegram_delivery.py --report output/report.md
           fi

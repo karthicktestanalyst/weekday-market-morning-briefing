@@ -244,7 +244,12 @@ def main() -> None:
     if args.pdf:
         pdf_path = Path(args.pdf)
         if pdf_path.exists():
-            pdf_mid = send_document(token, chat_id, pdf_path, caption="தமிழ் காலை சந்தை முன்னோட்டம் (Standalone Tamil PDF)")
+            cap = (
+                "Indian Market Morning Briefing — Bilingual (English + தமிழ்) PDF"
+                if "bilingual" in pdf_path.name.lower()
+                else "தமிழ் காலை சந்தை முன்னோட்டம் (Standalone Tamil PDF)"
+            )
+            pdf_mid = send_document(token, chat_id, pdf_path, caption=cap)
 
     print(json.dumps({
         "auth": auth_info,
