@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from market_briefing_tool import IST, fetch_eod_bundle, purge_old_reports
+from market_briefing_tool import IST, build_offline_fixture_bundle, fetch_eod_bundle, purge_old_reports
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output"
@@ -1078,8 +1078,13 @@ def build_bilingual_html(en_md: str, ta_md: str, data: dict[str, Any]) -> str:
 """
 
 
-def generate_all(as_of: dt.date | None = None, out_dir: Path = OUTPUT_DIR, retention_days: int = 30) -> dict[str, Any]:
-    data = fetch_eod_bundle(as_of=as_of, save_json=True)
+def generate_all(
+    as_of: dt.date | None = None,
+    out_dir: Path = OUTPUT_DIR,
+    retention_days: int = 30,
+    offline_fixture: bool = False,
+) -> dict[str, Any]:
+    data = build_offline_fixture_bundle(as_of=as_of) if offline_fixture else fetch_eod_bundle(as_of=as_of, save_json=True)
     zones = {sym: extract_zones(sym, data) for sym in ("NIFTY", "BANKNIFTY", "SENSEX")}
 
     en_md = build_english_markdown(data, zones)
@@ -1141,9 +1146,15 @@ def main() -> None:
     parser.add_argument("--as-of", help="Target date YYYY-MM-DD (defaults to today IST).")
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR), help="Output directory for generated artifacts.")
     parser.add_argument("--retention-days", type=int, default=30, help="Auto-delete local reports/PDFs older than N days (default: 30).")
+    parser.add_argument("--offline-fixture", action="store_true", help="Use deterministic URL-free fixture (for unauthenticated PR CI checks).")
     args = parser.parse_args()
     as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.datetime.now(IST).date()
-    result = generate_all(as_of=as_of, out_dir=Path(args.out_dir), retention_days=args.retention_days)
+    result = generate_all(
+        as_of=as_of,
+        out_dir=Path(args.out_dir),
+        retention_days=args.retention_days,
+        offline_fixture=args.offline_fixture,
+    )
     print(json.dumps(result, indent=2))
 
 

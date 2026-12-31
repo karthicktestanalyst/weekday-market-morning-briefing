@@ -23,6 +23,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from config_loader import load_runtime_config
+
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 HEADERS = {
     "User-Agent": (
@@ -33,9 +35,10 @@ HEADERS = {
 }
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
-UPSTOX_HOLIDAYS_URL = "https://api.upstox.com/v2/market/holidays"
-MONEYCONTROL_GIFT_URL = "https://www.moneycontrol.com/live-index/gift-nifty"
-NSE_FIIDII_URL = "https://www.nseindia.com/api/fiidiiTradeReact"
+
+
+def _cfg() -> dict[str, Any]:
+    return load_runtime_config()
 
 
 def http_get(url: str, timeout: int = 25, extra_headers: dict[str, str] | None = None) -> bytes:
@@ -86,12 +89,14 @@ def fetch_holiday_status(as_of: dt.date) -> dict[str, Any]:
     calendar: dict[str, dict[str, Any]] = {}
     source = "weekday_fallback"
     try:
-        raw = json.loads(http_get(UPSTOX_HOLIDAYS_URL, timeout=15).decode("utf-8"))
-        for row in raw.get("data") or []:
-            if row.get("date"):
-                calendar[row["date"]] = row
-        if calendar:
-            source = UPSTOX_HOLIDAYS_URL
+        hol_url = str(_cfg().get("holidays_url") or "").strip()
+        if hol_url:
+            raw = json.loads(http_get(hol_url, timeout=15).decode("utf-8"))
+            for row in raw.get("data") or []:
+                if row.get("date"):
+                    calendar[row["date"]] = row
+            if calendar:
+                source = "exchange_holiday_feed"
     except Exception:
         pass
 
@@ -139,8 +144,9 @@ def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
     now_ist = dt.datetime.now(IST)
     target_date = as_of or now_ist.date()
     is_pre_market = now_ist.date() == target_date and now_ist.time() < dt.time(9, 15)
+    cfg = _cfg()
     try:
-        html = http_get(MONEYCONTROL_GIFT_URL, timeout=15).decode("utf-8", errors="ignore")
+        html = http_get(str(cfg["gift_nifty_url"]), timeout=15).decode("utf-8", errors="ignore")
         m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
         if not m:
             m = re.search(r"__NEXT_DATA__[^>]*>(.*?)</script>", html, re.S)
@@ -158,7 +164,6 @@ def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
             raise ValueError("invalid_quote")
         chg = round(last - prev, 2)
         pct = round((last - prev) / prev * 100.0, 2)
-        # Check if quote timestamp itself is pre-market (< 09:15 IST)
         quote_pre_market = is_pre_market
         try:
             q_dt = dt.datetime.strptime(lastupd, "%d %b, %Y %H:%M").replace(tzinfo=IST)
@@ -168,7 +173,7 @@ def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
             pass
         return {
             "available": True,
-            "source": "Moneycontrol GIFT Nifty",
+            "source": "GIFT Nifty Feed",
             "last": round(last, 2),
             "prev_close": round(prev, 2),
             "open": round(opening, 2),
@@ -181,13 +186,14 @@ def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
             "session_phase": "pre_market" if quote_pre_market else "post_open_or_intraday",
         }
     except Exception as mc_exc:
-        # Secondary fallback: NSE marketStatus API (giftNifty block)
         try:
+            ms_url = str(cfg.get("nse_market_status_url") or "")
+            ms_ref = str(cfg.get("nse_base_referer") or "")
             ms_raw = json.loads(
                 http_get(
-                    "https://www.nseindia.com/api/marketStatus",
+                    ms_url,
                     timeout=12,
-                    extra_headers={"Referer": "https://www.nseindia.com/"},
+                    extra_headers={"Referer": ms_ref} if ms_ref else None,
                 ).decode("utf-8")
             )
             gn = ms_raw.get("giftnifty") or {}
@@ -197,7 +203,7 @@ def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
             if last > 0:
                 return {
                     "available": True,
-                    "source": "NSE marketStatus GIFT Nifty (fallback)",
+                    "source": "GIFT Nifty Exchange Fallback",
                     "last": round(last, 2),
                     "prev_close": round(last - chg, 2),
                     "open": None,
@@ -215,9 +221,10 @@ def fetch_gift_nifty(as_of: dt.date | None = None) -> dict[str, Any]:
 
 
 def fetch_participant_oi(eod_date: dt.date) -> dict[str, Any]:
-    """Fetch official NSE Participant-wise OI CSV for FII/DII/Client/Pro Index Futures net contracts."""
-    url = f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{eod_date.strftime('%d%m%Y')}.csv"
+    """Fetch official Participant-wise OI CSV via encrypted runtime config template."""
     try:
+        tpl = str(_cfg()["nse_participant_oi_tpl"])
+        url = tpl.format(ddmmyyyy=eod_date.strftime("%d%m%Y"))
         raw = http_get(url, timeout=15).decode("utf-8-sig", errors="replace")
         lines = [ln for ln in raw.splitlines() if ln.strip()]
         if len(lines) < 3:
@@ -246,7 +253,7 @@ def fetch_participant_oi(eod_date: dt.date) -> dict[str, Any]:
         return {
             "available": True,
             "date": eod_date.isoformat(),
-            "source": "NSE Participant-wise OI CSV",
+            "source": "Exchange Participant OI",
             "participants": participants,
         }
     except Exception as exc:
@@ -254,20 +261,11 @@ def fetch_participant_oi(eod_date: dt.date) -> dict[str, Any]:
 
 
 def fetch_market_headlines(max_per_bucket: int = 3) -> dict[str, list[dict[str, str]]]:
-    """Fetch categorized recent geopolitical, US/Fed, trade, and Indian market headlines via key-free RSS."""
+    """Fetch categorized recent geopolitical, US/Fed, trade, and Indian market headlines via encrypted config RSS feeds."""
+    raw_buckets = _cfg().get("rss_feeds") or {}
     buckets: dict[str, list[tuple[str, str]]] = {
-        "us_fed": [
-            ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
-            ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
-        ],
-        "geopolitics": [
-            ("BBC Middle East", "https://feeds.bbci.co.uk/news/world/middle_east/rss.xml"),
-            ("BBC Europe", "https://feeds.bbci.co.uk/news/world/europe/rss.xml"),
-            ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
-        ],
-        "india_markets": [
-            ("ET Markets", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
-        ],
+        k: [(str(pair[0]), str(pair[1])) for pair in (raw_buckets.get(k) or []) if len(pair) >= 2]
+        for k in ("us_fed", "geopolitics", "india_markets")
     }
     patterns = {
         "us_fed": re.compile(r"(fed|fomc|treasury|yield|bond|auction|rate|inflation|pce|cpi|dollar|tariff|trade|trump|us\b|chip)", re.I),
@@ -301,8 +299,7 @@ def fetch_market_headlines(max_per_bucket: int = 3) -> dict[str, list[dict[str, 
 
 
 def fetch_sebi_disclosures(max_items: int = 5) -> dict[str, Any]:
-    """Fetch recent official NSE corporate announcements matching SEBI PIT/SAST, results, deals & trading window."""
-    url = "https://www.nseindia.com/api/corporate-announcements?index=equities"
+    """Fetch recent corporate announcements matching SEBI PIT/SAST, results, deals & trading window."""
     rules = [
         ("trading window", "Trading Window Notice", "வர்த்தகச் சாளர அறிவிப்பு"),
         ("takeovers regulations|substantial acquisition", "SAST Disclosure", "SAST பங்கு வாங்குதல் அறிவிப்பு"),
@@ -311,8 +308,11 @@ def fetch_sebi_disclosures(max_items: int = 5) -> dict[str, Any]:
         ("acquisition|order win|award of order|fund rais", "Deal / Order / Fundraise", "ஒப்பந்தம் / நிதி திரட்டல் அறிவிப்பு"),
     ]
     try:
+        cfg = _cfg()
+        url = str(cfg["nse_corp_announcements_url"])
+        ref = str(cfg.get("nse_corp_referer") or "")
         rows = json.loads(
-            http_get(url, timeout=12, extra_headers={"Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements"}).decode("utf-8")
+            http_get(url, timeout=12, extra_headers={"Referer": ref} if ref else None).decode("utf-8")
         )
         items: list[dict[str, str]] = []
         for row in rows:
@@ -329,17 +329,19 @@ def fetch_sebi_disclosures(max_items: int = 5) -> dict[str, Any]:
                     break
             if len(items) >= max_items:
                 break
-        return {"available": True, "source": "NSE Corporate Announcements", "items": items}
+        return {"available": True, "source": "Exchange Corporate Filings", "items": items}
     except Exception as exc:
         return {"available": False, "error": str(exc), "items": []}
 
 
 def fetch_bulk_block_deals(max_items: int = 4) -> dict[str, Any]:
-    """Fetch latest official NSE Bulk & Block Deals summarized by value (Rs Cr)."""
-    url = "https://www.nseindia.com/api/snapshot-capital-market-largedeal"
+    """Fetch latest Bulk & Block Deals summarized by value (Rs Cr)."""
     try:
+        cfg = _cfg()
+        url = str(cfg["nse_large_deals_url"])
+        ref = str(cfg.get("nse_large_deals_referer") or "")
         raw = json.loads(
-            http_get(url, timeout=12, extra_headers={"Referer": "https://www.nseindia.com/market-data/large-deals"}).decode("utf-8")
+            http_get(url, timeout=12, extra_headers={"Referer": ref} if ref else None).decode("utf-8")
         )
         as_on = str(raw.get("as_on_date") or "").strip()
         deals: list[dict[str, Any]] = []
@@ -361,7 +363,7 @@ def fetch_bulk_block_deals(max_items: int = 4) -> dict[str, Any]:
                 })
             bucket.sort(key=lambda x: x["value_cr"], reverse=True)
             deals.extend(bucket[: max_items // 2])
-        return {"available": True, "as_on_date": as_on, "source": "NSE Large Deals", "items": deals}
+        return {"available": True, "as_on_date": as_on, "source": "Exchange Large Deals", "items": deals}
     except Exception as exc:
         return {"available": False, "error": str(exc), "items": []}
 
@@ -422,14 +424,16 @@ def estimate_opening_bands(
 
 def fetch_fii_dii_flows() -> dict[str, Any]:
     try:
+        cfg = _cfg()
+        ref = str(cfg.get("nse_fiidii_referer") or "")
         raw = json.loads(
             http_get(
-                NSE_FIIDII_URL,
+                str(cfg["nse_fiidii_url"]),
                 timeout=15,
-                extra_headers={"Referer": "https://www.nseindia.com/reports/fii-dii"},
+                extra_headers={"Referer": ref} if ref else None,
             ).decode("utf-8")
         )
-        out: dict[str, Any] = {"available": True, "source": "NSE Provisional FII/DII Cash Data"}
+        out: dict[str, Any] = {"available": True, "source": "Exchange Provisional Cash Data"}
         for row in raw:
             cat = str(row.get("category") or "").upper()
             date_str = str(row.get("date") or "").strip()
@@ -453,8 +457,8 @@ def fetch_fii_dii_flows() -> dict[str, Any]:
 
 
 def fetch_yahoo_ohlc(symbol: str, target_date: dt.date | None = None, strict_before: dt.date | None = None) -> dict[str, Any] | None:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=15d&interval=1d"
     try:
+        url = str(_cfg()["yahoo_chart_tpl"]).format(symbol=symbol)
         raw = http_get(url, timeout=15)
         data = json.loads(raw.decode("utf-8"))
         res = data["chart"]["result"][0]
@@ -499,16 +503,20 @@ def fetch_yahoo_ohlc(symbol: str, target_date: dt.date | None = None, strict_bef
 
 
 def find_latest_eod_session(as_of: dt.date, max_lookback: int = 12) -> tuple[dt.date, bytes | None, bytes | None, bytes | None]:
-    """Walk backwards strictly before `as_of` to find the latest published NSE+BSE EOD date."""
+    """Walk backwards strictly before `as_of` to find the latest published EOD date via encrypted runtime templates."""
+    cfg = _cfg()
+    ind_tpl = str(cfg["nse_indices_archive_tpl"])
+    nse_fo_tpl = str(cfg["nse_fo_bhavcopy_tpl"])
+    bse_fo_tpl = str(cfg["bse_fo_bhavcopy_tpl"])
     for offset in range(1, max_lookback + 1):
         d = as_of - dt.timedelta(days=offset)
         if d.weekday() >= 5:
             continue
         ddmmyyyy = d.strftime("%d%m%Y")
         yyyymmdd = d.strftime("%Y%m%d")
-        ind_url = f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv"
-        nse_fo_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip"
-        bse_fo_url = f"https://www.bseindia.com/download/BhavCopy/Derivative/BhavCopy_BSE_FO_0_0_0_{yyyymmdd}_F_0000.CSV"
+        ind_url = ind_tpl.format(ddmmyyyy=ddmmyyyy)
+        nse_fo_url = nse_fo_tpl.format(yyyymmdd=yyyymmdd)
+        bse_fo_url = bse_fo_tpl.format(yyyymmdd=yyyymmdd)
         ind_bytes = nse_fo_bytes = bse_fo_bytes = None
         try:
             ind_bytes = http_get(ind_url, timeout=20)
@@ -528,11 +536,10 @@ def find_latest_eod_session(as_of: dt.date, max_lookback: int = 12) -> tuple[dt.
         if nse_fo_bytes or bse_fo_bytes or ind_bytes:
             return d, ind_bytes, nse_fo_bytes, bse_fo_bytes
 
-    # Fallback: use Yahoo Finance latest completed Indian trading date
     yf_nifty = fetch_yahoo_ohlc("%5ENSEI", strict_before=as_of)
     if yf_nifty and yf_nifty.get("date"):
         return dt.date.fromisoformat(yf_nifty["date"]), None, None, None
-    raise RuntimeError(f"Could not locate published NSE/BSE EOD data before {as_of}.")
+    raise RuntimeError(f"Could not locate published EOD data before {as_of}.")
 
 
 def parse_nse_indices(ind_bytes: bytes | None, eod_date: dt.date, as_of: dt.date) -> dict[str, dict[str, Any]]:
@@ -774,6 +781,96 @@ def analyze_option_chain(
     if next_expiry:
         result["next_expiry"] = summarize_expiry(next_expiry)
     return result
+
+
+def build_offline_fixture_bundle(as_of: dt.date | None = None) -> dict[str, Any]:
+    """Deterministic URL-free synthetic EOD fixture for unauthenticated Pull Request CI checks."""
+    as_of = as_of or dt.date(2026, 12, 30)
+    eod_date = as_of - dt.timedelta(days=1)
+    indices = {
+        "NIFTY": {"name": "Nifty 50", "date": eod_date.isoformat(), "open": 25401.30, "high": 25428.95, "low": 25141.80, "close": 25274.85, "points_change": -115.80, "pct_change": -0.46},
+        "BANKNIFTY": {"name": "Nifty Bank", "date": eod_date.isoformat(), "open": 63490.30, "high": 63522.90, "low": 62541.50, "close": 62849.75, "points_change": -542.00, "pct_change": -0.86},
+        "SENSEX": {"name": "BSE Sensex", "date": eod_date.isoformat(), "open": 82689.33, "high": 82747.95, "low": 81795.52, "close": 82181.98, "points_change": -337.10, "pct_change": -0.41},
+        "INDIA_VIX": {"name": "India VIX", "date": eod_date.isoformat(), "open": 12.95, "high": 13.26, "low": 12.73, "close": 13.10, "points_change": 0.15, "pct_change": 1.18},
+    }
+    vix_close = 13.10
+    pivots = {s: compute_pivots(indices[s]["high"], indices[s]["low"], indices[s]["close"]) for s in ("NIFTY", "BANKNIFTY", "SENSEX")}
+    vix_moves = {}
+    for s in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        c = indices[s]["close"]
+        dp = round(c * (vix_close / 100.0) / math.sqrt(252.0), 2)
+        wp = round(c * (vix_close / 100.0) / math.sqrt(52.0), 2)
+        vix_moves[s] = {"daily_1sigma_pts": dp, "daily_range_low": round(c - dp, 2), "daily_range_high": round(c + dp, 2), "weekly_1sigma_pts": wp}
+
+    def mk_chain(sym: str, spot: float, fut_c: float, atm: int, ce_c: float, pe_c: float, pe_f: int, pe_t: int, ce_f: int, ce_t: int, mp: int) -> dict[str, Any]:
+        st = round(ce_c + pe_c, 2)
+        exp = (as_of + dt.timedelta(days=6)).isoformat()
+        dm = round(st / 2.0, 2)
+        return {
+            "available": True,
+            "symbol": sym,
+            "spot_close": spot,
+            "near_futures": {"expiry": exp, "open": fut_c, "high": fut_c + 50, "low": fut_c - 50, "close": fut_c, "oi": 1000000, "chng_oi": 25000},
+            "next_futures": None,
+            "overall_pcr_all_expiries": 0.91,
+            "near_expiry": {
+                "expiry": exp,
+                "is_expiry_today": False,
+                "dte_calendar_days": 6,
+                "trading_sessions_left": 4,
+                "total_ce_oi": 10000000,
+                "total_pe_oi": 9100000,
+                "total_ce_chng_oi": 500000,
+                "total_pe_chng_oi": 450000,
+                "pcr": 0.91,
+                "max_pain": mp,
+                "atm_strike": atm,
+                "atm_ce_close": ce_c,
+                "atm_pe_close": pe_c,
+                "atm_straddle_price": st,
+                "straddle_lower_be": round(atm - st, 2),
+                "straddle_upper_be": round(atm + st, 2),
+                "daily_straddle_move": dm,
+                "daily_lower_be": round(spot - dm, 2),
+                "daily_upper_be": round(spot + dm, 2),
+                "top_pe_fresh_oi": [{"strike": pe_f, "oi": 4000000, "chng_oi": 1500000, "close": 95.0}],
+                "top_pe_fresh_actionable": [{"strike": pe_f, "oi": 4000000, "chng_oi": 1500000, "close": 95.0}],
+                "top_pe_overall_oi": [{"strike": pe_t, "oi": 5500000, "chng_oi": 900000, "close": 45.0}],
+                "top_pe_overall_actionable": [{"strike": pe_t, "oi": 5500000, "chng_oi": 900000, "close": 45.0}],
+                "top_ce_fresh_oi": [{"strike": ce_f, "oi": 4200000, "chng_oi": 1600000, "close": 90.0}],
+                "top_ce_fresh_actionable": [{"strike": ce_f, "oi": 4200000, "chng_oi": 1600000, "close": 90.0}],
+                "top_ce_overall_oi": [{"strike": ce_t, "oi": 6000000, "chng_oi": 1100000, "close": 35.0}],
+                "top_ce_overall_actionable": [{"strike": ce_t, "oi": 6000000, "chng_oi": 1100000, "close": 35.0}],
+            },
+        }
+
+    chains = {
+        "NIFTY": mk_chain("NIFTY", 25274.85, 25404.60, 25250, 175.55, 142.95, 25200, 24500, 25500, 26000, 25300),
+        "BANKNIFTY": mk_chain("BANKNIFTY", 62849.75, 63097.00, 62800, 605.40, 515.50, 62500, 61500, 63500, 64500, 63000),
+        "SENSEX": mk_chain("SENSEX", 82181.98, 82250.00, 82200, 350.00, 311.00, 81500, 80500, 82500, 83500, 82300),
+    }
+    gift = {"available": True, "source": "GIFT Nifty Feed", "last": 25464.00, "prev_close": 25378.50, "open": 25459.00, "high": 25488.00, "low": 25425.00, "points_change": 85.50, "pct_change": 0.34, "timestamp_ist": "30 Dec, 2026 08:30", "is_pre_market": True, "session_phase": "pre_market"}
+    return {
+        "generated_at_ist": dt.datetime.now(IST).isoformat(),
+        "as_of_ist": as_of.isoformat(),
+        "as_of_weekday": as_of.strftime("%A"),
+        "prior_eod_date": eod_date.isoformat(),
+        "prior_eod_weekday": eod_date.strftime("%A"),
+        "market_status": {"is_trading_day": True, "is_market_holiday": False, "nse_open": True, "bse_open": True, "closure_reason": "", "next_trading_day": (as_of + dt.timedelta(days=1)).isoformat(), "next_trading_weekday": "Thursday", "calendar_source": "fixture"},
+        "gift_nifty": gift,
+        "opening_estimates": estimate_opening_bands(indices, gift, nifty_near_futures=chains["NIFTY"]["near_futures"]),
+        "fii_dii_cash": {"available": True, "source": "Exchange Provisional Cash Data", "date": eod_date.isoformat(), "fii": {"date": eod_date.isoformat(), "buy_cr": 13090.16, "sell_cr": 8359.14, "net_cr": 4731.02}, "dii": {"date": eod_date.isoformat(), "buy_cr": 14085.27, "sell_cr": 16179.36, "net_cr": -2094.09}},
+        "participant_oi": {"available": True, "date": eod_date.isoformat(), "source": "Exchange Participant OI", "participants": {"FII": {"fut_idx_long": 50000, "fut_idx_short": 135217, "fut_idx_net": -85217, "opt_idx_call_net": 0, "opt_idx_put_net": 0}, "DII": {"fut_idx_net": 6924}, "Pro": {"fut_idx_net": -32104}, "Client": {"fut_idx_net": 110397}}},
+        "headlines_by_topic": {"us_fed": [{"source": "Global Feed", "title": "Treasury yields hold steady ahead of policy minutes", "link": ""}], "geopolitics": [{"source": "World Feed", "title": "Energy shipping routes monitored amid regional talks", "link": ""}], "india_markets": [{"source": "Markets Feed", "title": "Benchmark indices track institutional flows into year-end", "link": ""}]},
+        "sebi_disclosures": {"available": True, "source": "Exchange Corporate Filings", "items": [{"symbol": "SAMPLECO", "timestamp": "29-Dec-2026 20:00:00", "category_en": "Trading Window Notice", "category_ta": "வர்த்தகச் சாளர அறிவிப்பு", "desc": "Closure of trading window"}]},
+        "bulk_block_deals": {"available": True, "as_on_date": eod_date.isoformat(), "source": "Exchange Large Deals", "items": [{"type": "Block", "symbol": "SAMPLECO", "side": "BUY", "date": eod_date.isoformat(), "value_cr": 85.50, "client": "INSTITUTIONAL FUND"}]},
+        "indices": indices,
+        "india_vix_implied": {"vix_close": vix_close, "vix_points_change": 0.15, "vix_pct_change": 1.18, "daily_1sigma_pct": round(vix_close / math.sqrt(252.0), 2), "weekly_1sigma_pct": round(vix_close / math.sqrt(52.0), 2), "per_index": vix_moves},
+        "pivots": pivots,
+        "option_chains": chains,
+        "global_cues": {"sp500": {"close": 7393.40, "pct_change": -0.34}, "nasdaq": {"close": 24936.33, "pct_change": -0.61}, "dow": {"close": 50455.94, "pct_change": -0.05}, "us10y": {"close": 5.06, "pct_change": 0.40}, "usdinr": {"close": 93.57, "pct_change": 0.07}, "gold": {"close": 3560.20, "pct_change": -0.11}, "hang_seng": {"close": 22762.55, "pct_change": 1.18}, "ftse": {"close": 10945.50, "pct_change": 0.07}},
+        "crude_oil": {"brent": {"close": 86.42, "pct_change": -3.30}, "wti": {"close": 78.32, "pct_change": -0.77}},
+    }
 
 
 def fetch_eod_bundle(as_of: dt.date | None = None, save_json: bool = True) -> dict[str, Any]:
