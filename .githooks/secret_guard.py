@@ -22,8 +22,19 @@ PATTERNS = {
     "generic_bearer_secret": re.compile(r"Authorization:\s*Bearer\s+(?!\$|contract-test-token)[A-Za-z0-9._-]{20,}"),
 }
 
-FORBIDDEN_FILENAMES = re.compile(r"(^|/)(\.env(\..+)?|.*\.pem|.*\.key|.*\.p12|.*\.bot-receipt)$", re.IGNORECASE)
-ENV_SECRET_NAMES = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_BOT_ID", "NSE_OI_CHAT_ID", "NSE_OI_BOT_ID", "PUBLICATION_WEBHOOK_TOKEN")
+FORBIDDEN_FILENAMES = re.compile(
+    r"(^|/)(\.env(\..+)?|\.briefing_config.*|.*\.dpapi|.*\.pem|.*\.key|.*\.p12|.*\.bot-receipt)$",
+    re.IGNORECASE,
+)
+ENV_SECRET_NAMES = (
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+    "TELEGRAM_BOT_ID",
+    "NSE_OI_CHAT_ID",
+    "NSE_OI_BOT_ID",
+    "PUBLICATION_WEBHOOK_TOKEN",
+    "BRIEFING_CONFIG_JSON",
+)
 
 
 def get_env_literals() -> list[tuple[str, str]]:

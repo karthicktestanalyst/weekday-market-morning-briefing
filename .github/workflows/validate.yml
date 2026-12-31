@@ -20,10 +20,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check Python syntax across all modules
-        run: python3 -m py_compile market_briefing_tool.py generate_briefing.py publish_webhook.py validate_briefing.py telegram_delivery.py schedule_guard.py .githooks/secret_guard.py && python3 .githooks/secret_guard.py --self-test
-
-      - name: Generate dry-run briefing & run full validation + loopback webhook test
+      - name: Check Python syntax & encrypted config loader self-test
         run: |
-          python3 generate_briefing.py --out-dir output
+          python3 -m py_compile config_loader.py market_briefing_tool.py generate_briefing.py publish_webhook.py validate_briefing.py telegram_delivery.py schedule_guard.py .githooks/secret_guard.py
+          python3 config_loader.py --self-test
+          python3 .githooks/secret_guard.py --self-test
+
+      - name: Verify zero hardcoded data-feed URLs in tracked code
+        run: |
+          if git grep -n -E "upstox|moneycontrol|nseindia|bseindia|nsearchives|finance\.yahoo|bbci\.co\.uk|economictimes" -- '*.py' 'README.md'; then
+            echo "ERROR: Hardcoded provider URL or identifier detected in tracked files!"
+            exit 1
+          fi
+
+      - name: Generate fixture briefing & run full validation + math + webhook contract tests
+        run: |
+          python3 generate_briefing.py --offline-fixture --out-dir output
           python3 validate_briefing.py --report output/report.md --payload output/publication_payload.json
