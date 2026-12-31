@@ -133,3 +133,33 @@ jobs:
           PUBLICATION_WEBHOOK_URL: ${{ secrets.PUBLICATION_WEBHOOK_URL }}
           PUBLICATION_WEBHOOK_TOKEN: ${{ secrets.PUBLICATION_WEBHOOK_TOKEN }}
         run: python3 publish_webhook.py --payload output/publication_payload.json
+
+      - name: Send isolated status / failure alert to secondary Telegram bot
+        if: ${{ always() }}
+        env:
+          ALERT_TELEGRAM_BOT_TOKEN: ${{ secrets.ALERT_TELEGRAM_BOT_TOKEN }}
+          ALERT_TELEGRAM_CHAT_ID: ${{ secrets.ALERT_TELEGRAM_CHAT_ID }}
+          ALERT_TELEGRAM_BOT_ID: ${{ secrets.ALERT_TELEGRAM_BOT_ID }}
+          JOB_STATUS: ${{ job.status }}
+          SHOULD_RUN: ${{ steps.guard.outputs.should_run }}
+          GUARD_REASON: ${{ steps.guard.outputs.reason }}
+          DELIVER_OUTCOME: ${{ steps.deliver.outcome }}
+          STEP_GENERATE: ${{ steps.generate.outcome }}
+          STEP_VALIDATE: ${{ steps.validate.outcome }}
+          STEP_PDF: ${{ steps.pdf.outcome }}
+          STEP_DELIVER: ${{ steps.deliver.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          failed=""
+          [[ "$STEP_GENERATE" == "failure" ]] && failed="generate"
+          [[ "$STEP_VALIDATE" == "failure" ]] && failed="validate"
+          [[ "$STEP_PDF" == "failure" ]] && failed="pdf"
+          [[ "$STEP_DELIVER" == "failure" ]] && failed="deliver"
+          python3 status_alert.py \
+            --job-status "$JOB_STATUS" \
+            --should-run "${SHOULD_RUN:-true}" \
+            --guard-reason "$GUARD_REASON" \
+            --failed-step "$failed" \
+            --pdf-sent "$DELIVER_OUTCOME" \
+            --date-ist "${{ steps.guard.outputs.today_ist }}" \
+            --run-url "$RUN_URL"
