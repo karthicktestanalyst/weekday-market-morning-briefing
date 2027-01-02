@@ -241,6 +241,7 @@ def main() -> None:
         sent_ids["tamil"].append(send_message(token, chat_id, chunk))
 
     pdf_mid = None
+    extra_pdf_results: list[dict] = []
     if args.pdf:
         pdf_path = Path(args.pdf)
         if pdf_path.exists():
@@ -251,11 +252,25 @@ def main() -> None:
             )
             pdf_mid = send_document(token, chat_id, pdf_path, caption=cap)
 
+            # Optional isolated PDF-only delivery to additional Telegram group(s)
+            extra_raw = os.environ.get("EXTRA_PDF_CHAT_IDS", "").strip()
+            extra_token = (os.environ.get("EXTRA_PDF_BOT_TOKEN", "").strip() or token)
+            extra_ids = [x.strip() for x in extra_raw.split(",") if x.strip() and x.strip() != chat_id]
+            for idx, extra_cid in enumerate(extra_ids, 1):
+                try:
+                    emid = send_document(extra_token, extra_cid, pdf_path, caption=cap)
+                    extra_pdf_results.append({"target_index": idx, "status": "sent", "message_id": emid})
+                except SystemExit as exc:
+                    extra_pdf_results.append({"target_index": idx, "status": "failed", "error": str(exc)[:80]})
+                except Exception as exc:
+                    extra_pdf_results.append({"target_index": idx, "status": "failed", "error": type(exc).__name__})
+
     print(json.dumps({
         "auth": auth_info,
         "delivered": True,
         "message_ids": sent_ids,
         "pdf_message_id": pdf_mid,
+        "extra_pdf_deliveries": extra_pdf_results,
     }, indent=2))
 
 
